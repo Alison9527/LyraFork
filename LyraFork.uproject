@@ -287,6 +287,10 @@
 		{
 			"Name": "EnemyAI",
 			"Enabled": true
+		},
+		{
+			"Name": "HordePvE",
+			"Enabled": true
 		}
 	]
 }
