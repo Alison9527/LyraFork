@@ -1,7 +1,8 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 
-#include "Horde/HordePlayerSpawningManagerComponent.h"
+#include "Player/HordePlayerSpawningManagerComponent.h"
 
+#include "Character/LyraHealthComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/Pawn.h"
@@ -20,28 +21,36 @@ UHordePlayerSpawningManagerComponent::UHordePlayerSpawningManagerComponent(const
 
 AActor* UHordePlayerSpawningManagerComponent::OnChoosePlayerStart(AController* Player, TArray<ALyraPlayerStart*>& PlayerStarts)
 {
-	if (!Player || PlayerStarts.IsEmpty())
+	if (!Player || PlayerStarts.IsEmpty() || !GetWorld())
 	{
 		return nullptr;
 	}
 
-	// 收集中途仍存活的队友位置（Player 自己此时还没有 Pawn）
+	// 只统计仍存活的队友（Player 自己此刻还没有 Pawn）
 	TArray<FVector> AliveTeammateLocations;
-	if (UWorld* World = GetWorld())
+	for (FConstPlayerControllerIterator It = GetWorld()->GetPlayerControllerIterator(); It; ++It)
 	{
-		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+		APlayerController* OtherController = It->Get();
+		if (!OtherController || OtherController == Player)
 		{
-			APlayerController* OtherController = It->Get();
-			if (!OtherController || OtherController == Player)
+			continue;
+		}
+
+		APawn* OtherPawn = OtherController->GetPawn();
+		if (!OtherPawn)
+		{
+			continue;
+		}
+
+		if (const ULyraHealthComponent* HealthComp = ULyraHealthComponent::FindHealthComponent(OtherPawn))
+		{
+			if (HealthComp->IsDeadOrDying())
 			{
 				continue;
 			}
-
-			if (APawn* OtherPawn = OtherController->GetPawn())
-			{
-				AliveTeammateLocations.Add(OtherPawn->GetActorLocation());
-			}
 		}
+
+		AliveTeammateLocations.Add(OtherPawn->GetActorLocation());
 	}
 
 	// 队友几何重心
@@ -65,24 +74,28 @@ AActor* UHordePlayerSpawningManagerComponent::OnChoosePlayerStart(AController* P
 			continue;
 		}
 
+		const bool bHasInitialTag = Start->GetGameplayTags().HasTag(HordeGameplayTags::Spawn_Initial);
 		float Score = 0.0f;
+
 		if (AliveTeammateLocations.IsEmpty())
 		{
-			// 开局：优先带 Horde.Spawn.Initial 的出生点，把 5 人集中在安全区。
-			// 同时兼容关卡里手填的 Actor Tag，方便不用编译就能调。
-			const bool bIsInitial = Start->GetGameplayTags().HasTag(HordeGameplayTags::Spawn_Initial)
-				|| Start->ActorHasTag(FName(TEXT("Spawn.Initial")));
-			Score = bIsInitial ? 100.0f : 10.0f;
+			// 开局集结：优先带 Horde.Spawn.Initial 的安全出生点
+			Score = bHasInitialTag ? 1000.0f : 10.0f;
 		}
 		else
 		{
-			// 战中复活：围绕队友重心，距离理想值时得分最高
+			// 战中复活：越靠近理想距离分越高，过近/过远额外扣分
 			const float DistToCentroid = FVector::Dist(Start->GetActorLocation(), SquadCentroid);
-			Score = 1000.0f - FMath::Abs(DistToCentroid - IdealSquadDistance);
+			Score = 1000.0f - FMath::Abs(DistToCentroid - IdealSquadRespawnDistance);
 
 			if (DistToCentroid < MinSquadDistance || DistToCentroid > MaxSquadDistance)
 			{
 				Score -= 200.0f;
+			}
+
+			if (bHasInitialTag)
+			{
+				Score -= InitialStartPenalty;
 			}
 		}
 
@@ -95,8 +108,8 @@ AActor* UHordePlayerSpawningManagerComponent::OnChoosePlayerStart(AController* P
 
 	if (BestStart)
 	{
-		// 立即认领，防止同一帧内后续玩家的 IsClaimed() 还没看到占用而重叠生成。
-		// 基类 ChoosePlayerStart 之后还会再 TryClaim 一次，重复调用是安全的（返回 false）。
+		// 立即认领，防止同帧内后续玩家还没看到占用而重叠生成。
+		// 基类 ChoosePlayerStart 之后还会 TryClaim 一次；重复调用安全返回 false。
 		BestStart->TryClaim(Player);
 		UE_LOG(LogHordeSpawning, Log, TEXT("Picked PlayerStart %s (score=%.1f) for %s"),
 			*BestStart->GetName(), BestScore, *Player->GetName());

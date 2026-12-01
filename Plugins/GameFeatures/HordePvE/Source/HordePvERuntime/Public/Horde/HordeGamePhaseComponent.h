@@ -61,6 +61,13 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Horde|Phase")
 	float GetExtractionProgress() const { return ExtractionProgress; }
 
+	/** 把阶段枚举转成可读文本 */
+	UFUNCTION(BlueprintPure, Category = "Horde|Phase")
+	static FString GetPhaseDisplayName(EHordeGamePhase Phase);
+
+	/** 每帧把当前阶段与剩余时间直接打印到屏幕（GEngine->AddOnScreenDebugMessage） */
+	void DrawScreenDebugOverlay() const;
+
 	UPROPERTY(BlueprintAssignable, Category = "Horde|Phase")
 	FOnHordePhaseChanged OnPhaseChanged;
 

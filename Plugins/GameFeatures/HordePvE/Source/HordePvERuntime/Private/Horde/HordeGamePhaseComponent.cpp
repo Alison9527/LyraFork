@@ -11,6 +11,8 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "GameFramework/PlayerState.h"
+#include "GameModes/HordeGameMode.h"
+#include "Character/LyraHealthComponent.h"
 #include "GameplayEffect.h"
 #include "Net/UnrealNetwork.h"
 
@@ -34,19 +36,35 @@ void UHordeGamePhaseComponent::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (GetOwnerRole() != ROLE_Authority)
-	{
-		// 客户端只依赖复制下来的 PhaseEndServerTime 本地求差，不需要 Tick
-		return;
-	}
-
+	// 客户端也要开 Tick：虽然不跑状态机，但要用复制下来的 PhaseEndServerTime
+	// 本地求差并每帧把阶段与时间打印到屏幕。
 	SetComponentTickEnabled(true);
-	TransitionToPhase(EHordeGamePhase::WaitingForPlayers);
+
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		const AGameStateBase* GameState = GetWorld() ? GetWorld()->GetGameState() : nullptr;
+		UE_LOG(LogHordePhase, Warning,
+			TEXT("PhaseComponent BeginPlay on AUTHORITY. Players=%d Required=%d NetMode=%d"),
+			GameState ? GameState->PlayerArray.Num() : -1, RequiredPlayers,
+			static_cast<int32>(GetNetMode()));
+
+		TransitionToPhase(EHordeGamePhase::WaitingForPlayers);
+	}
+	else
+	{
+		UE_LOG(LogHordePhase, Warning, TEXT("PhaseComponent BeginPlay on CLIENT (state machine stays on server)."));
+	}
 }
 
 void UHordeGamePhaseComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+	// Dedicated Server 没有视口，打印没有意义；Listen Server / 单机 / 客户端都显示。
+	if (GetNetMode() != NM_DedicatedServer && GEngine)
+	{
+		DrawScreenDebugOverlay();
+	}
 
 	if (GetOwnerRole() != ROLE_Authority)
 	{
@@ -64,12 +82,20 @@ void UHordeGamePhaseComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 	switch (CurrentPhase)
 	{
 	case EHordeGamePhase::WaitingForPlayers:
+	{
 		// 满员立即开局，否则等超时强制开局（避免死等机器人）
-		if (GameState->PlayerArray.Num() >= RequiredPlayers || ServerNow >= PhaseEndServerTime)
+		const int32 PlayerCount = GameState->PlayerArray.Num();
+		if (PlayerCount >= RequiredPlayers || ServerNow >= PhaseEndServerTime)
 		{
+			UE_LOG(LogHordePhase, Warning,
+				TEXT("WaitingForPlayers -> Warmup. Players=%d Required=%d Reason=%s"),
+				PlayerCount, RequiredPlayers,
+				PlayerCount >= RequiredPlayers ? TEXT("Full") : TEXT("Timeout"));
+
 			TransitionToPhase(EHordeGamePhase::Warmup);
 		}
 		break;
+	}
 
 	case EHordeGamePhase::Warmup:
 		if (ServerNow >= PhaseEndServerTime)
@@ -207,21 +233,32 @@ void UHordeGamePhaseComponent::HandleIntermissionStart()
 		return;
 	}
 
+	if (AHordeGameMode* HordeGameMode = Cast<AHordeGameMode>(GameMode))
+	{
+		// 统一走 AHordeGameMode：清尸体 -> RestartPlayer -> Horde 出生评分
+		HordeGameMode->RespawnAllDeadPlayers();
+	}
+	else
+	{
+		// 关卡忘记指定 AHordeGameMode 时的兜底，避免整个流程卡死
+		for (APlayerState* PlayerState : GameState->PlayerArray)
+		{
+			APlayerController* PlayerController = Cast<APlayerController>(PlayerState ? PlayerState->GetOwner() : nullptr);
+			if (PlayerController && PlayerController->GetPawn() == nullptr)
+			{
+				GameMode->RestartPlayer(PlayerController);
+			}
+		}
+	}
+
+	// 复活之后再补弹，保证新 Pawn 的 ASC 已经初始化
 	for (APlayerState* PlayerState : GameState->PlayerArray)
 	{
 		APlayerController* PlayerController = Cast<APlayerController>(PlayerState ? PlayerState->GetOwner() : nullptr);
-		if (!PlayerController)
+		if (PlayerController)
 		{
-			continue;
+			RefillAmmoForPlayer(PlayerController);
 		}
-
-		// Lyra 的死亡 Pawn 会被销毁/解除持有，GetPawn() == nullptr 即视为阵亡
-		if (PlayerController->GetPawn() == nullptr)
-		{
-			GameMode->RestartPlayer(PlayerController);
-		}
-
-		RefillAmmoForPlayer(PlayerController);
 	}
 }
 
@@ -266,6 +303,14 @@ void UHordeGamePhaseComponent::HandleExtractionTick(float DeltaTime)
 			continue;
 		}
 
+		if (const ULyraHealthComponent* HealthComp = ULyraHealthComponent::FindHealthComponent(Pawn))
+		{
+			if (HealthComp->IsDeadOrDying())
+			{
+				continue;
+			}
+		}
+
 		if (FVector::Dist2D(Pawn->GetActorLocation(), ExtractionCenter) <= ExtractionRadius)
 		{
 			++AliveInZone;
@@ -290,4 +335,43 @@ void UHordeGamePhaseComponent::HandleExtractionTick(float DeltaTime)
 void UHordeGamePhaseComponent::OnRep_CurrentPhase(EHordeGamePhase OldPhase)
 {
 	OnPhaseChanged.Broadcast(CurrentPhase, OldPhase);
+}
+
+FString UHordeGamePhaseComponent::GetPhaseDisplayName(EHordeGamePhase Phase)
+{
+	switch (Phase)
+	{
+	case EHordeGamePhase::WaitingForPlayers: return TEXT("WaitingForPlayers");
+	case EHordeGamePhase::Warmup:            return TEXT("Warmup");
+	case EHordeGamePhase::WaveActive:        return TEXT("WaveActive");
+	case EHordeGamePhase::Intermission:      return TEXT("Intermission");
+	case EHordeGamePhase::Extraction:        return TEXT("Extraction");
+	case EHordeGamePhase::GameOver:          return TEXT("GameOver");
+	default:                                 return TEXT("Unknown");
+	}
+}
+
+void UHordeGamePhaseComponent::DrawScreenDebugOverlay() const
+{
+	// 固定 Key 让每帧覆盖同一条消息，不会刷屏堆积。
+	static constexpr int32 PhaseOverlayKey = 0x484F5244; // 'HORD'
+
+	const float Remaining = GetRemainingPhaseTime();
+	const FString PhaseName = GetPhaseDisplayName(CurrentPhase);
+
+	const AGameStateBase* GameState = GetWorld() ? GetWorld()->GetGameState() : nullptr;
+	const int32 PlayerCount = GameState ? GameState->PlayerArray.Num() : -1;
+
+	FString Message = FString::Printf(
+		TEXT("[Horde] Phase: %s | Remaining: %.1fs | Wave: %d/%d | Players: %d/%d"),
+		*PhaseName, Remaining, GetCurrentWaveIndex(), WaveDurations.Num(),
+		PlayerCount, RequiredPlayers);
+
+	if (CurrentPhase == EHordeGamePhase::Extraction)
+	{
+		Message += FString::Printf(TEXT(" | Extraction: %.0f%%"), GetExtractionProgress() * 100.0f);
+	}
+
+	const FColor TextColor = (Remaining <= 5.0f) ? FColor::Red : FColor::Cyan;
+	GEngine->AddOnScreenDebugMessage(PhaseOverlayKey, 0.0f, TextColor, Message, false);
 }
