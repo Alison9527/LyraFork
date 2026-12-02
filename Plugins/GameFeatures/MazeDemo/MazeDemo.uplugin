@@ -23,7 +23,7 @@
     }
   ],
   "ExplicitlyLoaded": true,
-  "BuiltInInitialFeatureState": "Inactive",
+  "BuiltInInitialFeatureState": "Installed",
   "Plugins": [
     {
       "Name": "GameplayAbilities",

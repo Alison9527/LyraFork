@@ -204,14 +204,14 @@
 		},
 		{
 			"Name": "MovieRenderPipeline",
-			"Enabled": true,
+			"Enabled": false,
 			"TargetAllowList": [
 				"Editor"
 			]
 		},
 		{
 			"Name": "MoviePipelineMaskRenderPass",
-			"Enabled": true,
+			"Enabled": false,
 			"TargetAllowList": [
 				"Editor"
 			]
@@ -282,7 +282,7 @@
 		},
 		{
 			"Name": "MazeDemo",
-			"Enabled": true
+			"Enabled": false
 		},
 		{
 			"Name": "EnemyAI",

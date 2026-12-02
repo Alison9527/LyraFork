@@ -18,12 +18,11 @@ AHordeGameState::AHordeGameState(const FObjectInitializer& ObjectInitializer)
 		this, TEXT("HordePlayerSpawningManagerComponent"));
 
 	check(HordeSpawningManager);
+}
 
-	// 阶段组件同样直接创建：原先依赖 GameFeatureData 里的 AddComponents 挂到 ALyraGameState，
-	// 那条配置一旦没配好，BeginPlay 就不会执行、倒计时永远停在默认 WaitingForPlayers。
-	// 放进 GameState 构造后，只要 World Settings 用了 AHordeGameMode 就必然存在。
-	HordePhaseComponent = ObjectInitializer.CreateDefaultSubobject<UHordeGamePhaseComponent>(
-		this, TEXT("HordeGamePhaseComponent"));
-
-	check(HordePhaseComponent);
+UHordeGamePhaseComponent* AHordeGameState::GetHordePhaseComponent() const
+{
+	// 阶段组件由 GameFeatureAction_AddComponents 在 GameFeature 激活时动态挂载。
+	// GameState 不创建它，因此这里只按类型查找，GameFeature 未激活时自然返回 nullptr。
+	return FindComponentByClass<UHordeGamePhaseComponent>();
 }

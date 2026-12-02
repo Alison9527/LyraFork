@@ -157,7 +157,9 @@ void ALyraGameMode::HandleMatchAssignmentIfNotExpectingOne()
 		}
 
 		//@TODO: Pull this from a config setting or something
-		ExperienceId = FPrimaryAssetId(FPrimaryAssetType("LyraExperienceDefinition"), FName("B_LyraDefaultExperience"));
+		// LyraFork: the stock B_LyraDefaultExperience asset does not exist in this project.
+		// Fall back to the HordePvE experience that is actually cooked into the build.
+		ExperienceId = FPrimaryAssetId(FPrimaryAssetType("LyraExperienceDefinition"), FName("B_HordePvEExperience"));
 		ExperienceIdSource = TEXT("Default");
 	}
 
