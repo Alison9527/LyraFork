@@ -10,6 +10,7 @@
 struct FStateTreeExecutionContext;
 struct FTransformFragment;
 struct FHordeTargetFragment;
+struct FHordeAIStateFragment;
 class UHordePlayerTargetSubsystem;
 
 namespace UE::MassBehavior
@@ -64,4 +65,5 @@ protected:
 	TStateTreeExternalDataHandle<FTransformFragment> TransformHandle;
 	TStateTreeExternalDataHandle<UHordePlayerTargetSubsystem> PlayerTargetSubsystemHandle;
 	TStateTreeExternalDataHandle<FHordeTargetFragment> TargetFragmentHandle;
+	TStateTreeExternalDataHandle<FHordeAIStateFragment> AIStateFragmentHandle;
 };

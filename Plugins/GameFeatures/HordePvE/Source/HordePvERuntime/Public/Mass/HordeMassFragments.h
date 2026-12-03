@@ -67,4 +67,11 @@ struct HORDEPVERUNTIME_API FHordeAIStateFragment : public FMassFragment
 
 	float Health = 80.0f;
 	float MaxHealth = 80.0f;
+
+	/**
+	 * 进入 Dead 的服务端时间戳（GetServerWorldTimeSeconds）。
+	 * 0 表示尚未死亡；由 MassHordeNetworkSyncProcessor 记录，
+	 * 用于延迟销毁 Entity / 回收伤害代理，给客户端留出死亡表现时间。
+	 */
+	float DeathTime = 0.0f;
 };

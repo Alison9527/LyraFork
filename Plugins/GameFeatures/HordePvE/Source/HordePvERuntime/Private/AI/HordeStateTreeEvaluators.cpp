@@ -5,6 +5,7 @@
 #include "AI/HordeAILog.h"
 #include "AI/HordePlayerTargetSubsystem.h"
 #include "Mass/HordeMassAIFragments.h"
+#include "Mass/HordeMassFragments.h"
 #include "MassCommonFragments.h"
 #include "MassStateTreeDependency.h"
 #include "StateTreeExecutionContext.h"
@@ -17,6 +18,7 @@ bool FHordeFindNearestPlayerEvaluator::Link(FStateTreeLinker& Linker)
 	Linker.LinkExternalData(TransformHandle);
 	Linker.LinkExternalData(PlayerTargetSubsystemHandle);
 	Linker.LinkExternalData(TargetFragmentHandle);
+	Linker.LinkExternalData(AIStateFragmentHandle);
 
 	return true;
 }
@@ -25,6 +27,7 @@ void FHordeFindNearestPlayerEvaluator::GetDependencies(UE::MassBehavior::FStateT
 {
 	Builder.AddReadOnly(TransformHandle);
 	Builder.AddReadOnly(PlayerTargetSubsystemHandle);
+	Builder.AddReadOnly<FHordeAIStateFragment>();
 	Builder.AddReadWrite<FHordeTargetFragment>();
 }
 
@@ -32,6 +35,20 @@ void FHordeFindNearestPlayerEvaluator::Tick(FStateTreeExecutionContext& Context,
 {
 	FInstanceDataType& InstanceData = Context.GetInstanceData(*this);
 	FHordeTargetFragment& Target = Context.GetExternalData(TargetFragmentHandle);
+
+	// 死亡后必须清空目标，否则 Chase Task 每帧都会重新寻路并把 MoveTarget 写回 Move，
+	// 覆盖掉同步处理器设置的 Stand，尸体会继续滑行。
+	const FHordeAIStateFragment& AIState = Context.GetExternalData(AIStateFragmentHandle);
+	if (AIState.ActionState == EHordeAIActionState::Dead)
+	{
+		InstanceData.bHasTarget = false;
+		InstanceData.DistanceToTarget = MAX_flt;
+		InstanceData.TargetLocation.Reset();
+		Target.bHasTarget = false;
+		Target.TargetLocation.Reset();
+		Target.DistanceToTarget = MAX_flt;
+		return;
+	}
 
 	InstanceData.TimeUntilRefresh -= DeltaTime;
 	if (InstanceData.TimeUntilRefresh > 0.0f)

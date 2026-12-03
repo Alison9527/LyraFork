@@ -2,13 +2,19 @@
 
 #include "Mass/MassReplicationManager.h"
 
+#include "AbilitySystemGlobals.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "HAL/IConsoleManager.h"
+#include "Kismet/GameplayStatics.h"
+#include "Mass/HordeDamageProxyActor.h"
 #include "Mass/HordeProxyActor.h"
 #include "Net/UnrealNetwork.h"
+#include "Physics/LyraCollisionChannels.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MassReplicationManager)
 
@@ -20,6 +26,134 @@ namespace
 	{
 		return FTransform(FRotator::ZeroRotator, FVector::ZeroVector, FVector::ZeroVector);
 	}
+
+	// 分层诊断：先绕过武器射线直接验证 GAS 链路，再看代理状态是否可被射线命中。
+	static FAutoConsoleCommandWithWorldAndArgs GHordeDamageTestCmd(
+		TEXT("horde.Damage.Test"),
+		TEXT("Apply Lyra's DamageGameplayEffect_SetByCaller directly to every Horde damage proxy, bypassing weapon traces. Usage: horde.Damage.Test [Amount=25]"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+		{
+			const float Amount = Args.Num() > 0 ? FCString::Atof(*Args[0]) : 25.0f;
+
+			// GE 必须在权威端施加。用户在客户端窗口执行时，PIE 的服务端世界
+			// 与客户端世界同进程，直接从 WorldContexts 里找权威世界，避免
+			// 「在客户端跑了命令却什么都没发生」这种误判。
+			AMassReplicationManager* Manager = AMassReplicationManager::Get(World);
+			if (!Manager || !Manager->HasAuthority())
+			{
+				if (GEngine)
+				{
+					for (const FWorldContext& Context : GEngine->GetWorldContexts())
+					{
+						UWorld* Candidate = Context.World();
+						if (!Candidate || Candidate == World)
+						{
+							continue;
+						}
+						if (AMassReplicationManager* CandidateManager = AMassReplicationManager::Get(Candidate))
+						{
+							if (CandidateManager->HasAuthority())
+							{
+								Manager = CandidateManager;
+								break;
+							}
+						}
+					}
+				}
+			}
+
+			if (!Manager)
+			{
+				UE_LOG(LogHordeReplication, Warning, TEXT("horde.Damage.Test: no AMassReplicationManager in any world"));
+				return;
+			}
+			if (!Manager->HasAuthority())
+			{
+				UE_LOG(LogHordeReplication, Warning,
+					TEXT("horde.Damage.Test: no authoritative world in this process. Run it in the SERVER window or on the dedicated server console."));
+				return;
+			}
+
+			Manager->ApplyTestDamage(Amount);
+		}));
+
+	static FAutoConsoleCommandWithWorldAndArgs GHordeDamageDumpCmd(
+		TEXT("horde.Damage.Dump"),
+		TEXT("Dump NetID / authority / health / collision response of all Horde damage proxies."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World)
+		{
+			if (AMassReplicationManager* Manager = AMassReplicationManager::Get(World))
+			{
+				Manager->DumpDamageProxies();
+			}
+			else
+			{
+				UE_LOG(LogHordeReplication, Warning, TEXT("horde.Damage.Dump: no AMassReplicationManager in this world"));
+			}
+		}));
+
+	// 决定性诊断：用与 Lyra 武器完全相同的通道 / bTraceComplex 从本地玩家视角射一条线，
+	// 直接回答「开枪到底打中了谁」。GE 只会施加给 HitResult.GetActor() 的 ASC，
+	// 所以只要这里看不到 AHordeDamageProxyActor，就一定是射线没命中代理，而不是 GAS 坏了。
+	static FAutoConsoleCommandWithWorldAndArgs GHordeDamageProbeCmd(
+		TEXT("horde.Damage.Probe"),
+		TEXT("Run a Lyra-identical weapon trace from the local player's view and dump every hit actor (class / NetID / ASC / blocking)."),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>&, UWorld* World)
+		{
+			if (!World)
+			{
+				return;
+			}
+
+			APlayerController* PC = World->GetFirstPlayerController();
+			if (!PC)
+			{
+				UE_LOG(LogHordeReplication, Warning, TEXT("[Probe] no local PlayerController"));
+				return;
+			}
+
+			FVector ViewLoc = FVector::ZeroVector;
+			FRotator ViewRot = FRotator::ZeroRotator;
+			PC->GetPlayerViewPoint(ViewLoc, ViewRot);
+
+			const FVector Dir = ViewRot.Vector();
+			const FVector Start = ViewLoc;
+			const FVector End = Start + Dir * 10000.0;
+
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(HordeDamageProbe), /*bTraceComplex=*/true, PC->GetPawn());
+			TArray<FHitResult> Hits;
+			World->LineTraceMultiByChannel(Hits, Start, End, Lyra_TraceChannel_Weapon, Params);
+
+			UE_LOG(LogHordeReplication, Warning,
+				TEXT("[Probe] NetMode=%d Start=%s Dir=%s Hits=%d (GE only applies to HitResult.GetActor() with an ASC)"),
+				static_cast<int32>(World->GetNetMode()), *Start.ToString(), *Dir.ToString(), Hits.Num());
+
+			for (int32 i = 0; i < Hits.Num(); ++i)
+			{
+				const FHitResult& Hit = Hits[i];
+				AActor* HitActor = Hit.GetActor();
+				UAbilitySystemComponent* HitASC = HitActor
+					? UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(HitActor) : nullptr;
+				const AHordeDamageProxyActor* DamageProxy = Cast<AHordeDamageProxyActor>(HitActor);
+				const UPrimitiveComponent* HitComp = Hit.GetComponent();
+
+				UE_LOG(LogHordeReplication, Warning,
+					TEXT("[Probe]   #%d Blocking=%d Dist=%.0f Actor=%s Class=%s Loc=%s NetID=%d ASC=%s WeaponResp=%d"),
+					i, Hit.bBlockingHit ? 1 : 0, Hit.Distance,
+					*GetNameSafe(HitActor),
+					HitActor ? *HitActor->GetClass()->GetName() : TEXT("None"),
+					HitActor ? *HitActor->GetActorLocation().ToString() : TEXT("None"),
+					DamageProxy ? DamageProxy->GetHordeNetID() : -1,
+					*GetNameSafe(HitASC),
+					HitComp ? static_cast<int32>(HitComp->GetCollisionResponseToChannel(Lyra_TraceChannel_Weapon)) : -1);
+			}
+
+			if (Hits.Num() == 0)
+			{
+				UE_LOG(LogHordeReplication, Warning,
+					TEXT("[Probe]   no hits on Lyra_TraceChannel_Weapon; check that damage proxies exist on this client and are at the monster's location"));
+			}
+		}));
 }
 
 AMassReplicationManager::AMassReplicationManager()
@@ -109,6 +243,9 @@ int32 AMassReplicationManager::RegisterServerEntity(EHordeEnemyType Type, const 
 	ServerNetIDToIndexMap.Add(NetID, Index);
 	ReplicatedEntities.MarkItemDirty(ReplicatedEntities.Items[Index]);
 
+	// 为每个 Entity 生成一个服务端权威的伤害代理，让 Lyra 武器射线有可命中的 AActor。
+	SpawnDamageProxy(NetID, InitPos, MaxHealth);
+
 	return NetID;
 }
 
@@ -155,10 +292,165 @@ void AMassReplicationManager::UnregisterServerEntity(int32 NetID)
 	ServerNetIDToIndexMap.Remove(NetID);
 	ReplicatedEntities.MarkArrayDirty();
 
+	// 同步销毁 replicated 伤害代理，客户端 ActorChannel 会随之关闭。
+	DestroyDamageProxy(NetID);
+	ServerPendingDamage.Remove(NetID);
+
 	// DS 上没有本地玩家，但 Listen Server 需要同步清理自己的视觉表
 	if (GetNetMode() != NM_DedicatedServer)
 	{
 		OnClientEntityRemoved(NetID);
+	}
+}
+
+//==============================================================================
+// Lyra 伤害桥：DamageProxyActor <-> Mass Entity
+//==============================================================================
+
+AHordeDamageProxyActor* AMassReplicationManager::SpawnDamageProxy(int32 NetID, const FVector& Position, float MaxHealth)
+{
+	if (!HasAuthority() || !GetWorld())
+	{
+		return nullptr;
+	}
+
+	if (AHordeDamageProxyActor* Existing = DamageProxies.FindRef(NetID).Get())
+	{
+		return Existing;
+	}
+
+	UClass* ClassToSpawn = DamageProxyClass ? DamageProxyClass.Get() : AHordeDamageProxyActor::StaticClass();
+	const FTransform SpawnTransform(FRotator::ZeroRotator, Position);
+
+	// 关键：普通 SpawnActor 会立即触发 BeginPlay，那时 NetID / InitialMaxHealth / 位置
+	// 都还是默认值，于是 [Init] 诊断显示 NetID=0、Registered=0、Loc=(0,0,0)，
+	// ASC 也会按错误的 MaxHealth 初始化，且 HandleHealthChanged 的 NetID 判定不可靠。
+	// 改用 Deferred，在 FinishSpawning（触发 BeginPlay）之前写入关联键，
+	// 这样 replicated 初始 bunch 也带上正确的 NetID，客户端 OnRep 能立即注册。
+	AHordeDamageProxyActor* Proxy = GetWorld()->SpawnActorDeferred<AHordeDamageProxyActor>(
+		ClassToSpawn, SpawnTransform, /*Owner=*/nullptr, /*Instigator=*/nullptr,
+		ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+	if (!Proxy)
+	{
+		UE_LOG(LogHordeReplication, Warning, TEXT("Failed to spawn damage proxy for NetID=%d"), NetID);
+		return nullptr;
+	}
+
+	// Deferred 阶段只能写普通 UPROPERTY（InitialMaxHealth / HordeNetID），
+	// 绝不能碰 ASC 属性：此时 InitializeComponents() 尚未执行，
+	// SpawnedAttributes 为空，SetNumericAttributeBase 会触发
+	// GameplayEffect.cpp 的 "Unable to get attribute set" ensureMsgf 断言。
+	// 属性初始化由 AHordeDamageProxyActor::PostInitializeComponents() 完成。
+	Proxy->SetInitialMaxHealth(MaxHealth);
+	Proxy->SetHordeNetID(NetID);
+	DamageProxies.Add(NetID, Proxy);
+
+	UGameplayStatics::FinishSpawningActor(Proxy, SpawnTransform);
+
+	UE_LOG(LogHordeReplication, Log, TEXT("Spawned damage proxy NetID=%d MaxHealth=%.1f at %s"),
+		NetID, MaxHealth, *Position.ToString());
+	return Proxy;
+}
+
+void AMassReplicationManager::UpdateDamageProxyTransform(int32 NetID, const FVector& Position, float Yaw)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	if (AHordeDamageProxyActor* Proxy = DamageProxies.FindRef(NetID).Get())
+	{
+		Proxy->SetActorLocationAndRotation(Position, FRotator(0.0f, Yaw, 0.0f));
+	}
+}
+
+void AMassReplicationManager::DestroyDamageProxy(int32 NetID)
+{
+	if (AHordeDamageProxyActor* Proxy = DamageProxies.FindRef(NetID).Get())
+	{
+		Proxy->Destroy();
+	}
+	DamageProxies.Remove(NetID);
+}
+
+void AMassReplicationManager::RegisterDamageProxy(int32 NetID, AHordeDamageProxyActor* Proxy)
+{
+	if (NetID != 0 && Proxy)
+	{
+		DamageProxies.Add(NetID, Proxy);
+	}
+}
+
+void AMassReplicationManager::ReportDamage(int32 NetID, float NewHealth, float MaxHealth)
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	FHordePendingDamage& Pending = ServerPendingDamage.FindOrAdd(NetID);
+	Pending.Health = NewHealth;
+	Pending.MaxHealth = MaxHealth;
+}
+
+bool AMassReplicationManager::ConsumeDamage(int32 NetID, float& OutHealth, float& OutMaxHealth)
+{
+	FHordePendingDamage Pending;
+	if (!ServerPendingDamage.RemoveAndCopyValue(NetID, Pending))
+	{
+		return false;
+	}
+
+	OutHealth = Pending.Health;
+	OutMaxHealth = Pending.MaxHealth;
+	return true;
+}
+
+void AMassReplicationManager::ApplyTestDamage(float Amount)
+{
+	if (!HasAuthority())
+	{
+		UE_LOG(LogHordeReplication, Warning,
+			TEXT("horde.Damage.Test: must be run on the server (Role=%d, NetMode=%d)"),
+			static_cast<int32>(GetLocalRole()), static_cast<int32>(GetNetMode()));
+		return;
+	}
+
+	int32 Count = 0;
+	for (auto& Pair : DamageProxies)
+	{
+		if (AHordeDamageProxyActor* Proxy = Pair.Value.Get())
+		{
+			Proxy->ApplyTestDamage(Amount);
+			++Count;
+		}
+	}
+
+	UE_LOG(LogHordeReplication, Warning,
+		TEXT("horde.Damage.Test: applied %.1f damage to %d proxy(ies); NetMode=%d"),
+		Amount, Count, static_cast<int32>(GetNetMode()));
+}
+
+void AMassReplicationManager::DumpDamageProxies() const
+{
+	UE_LOG(LogHordeReplication, Warning,
+		TEXT("horde.Damage.Dump: NetMode=%d Authority=%d Role=%d Proxies=%d Items=%d Visuals=%d"),
+		static_cast<int32>(GetNetMode()), HasAuthority() ? 1 : 0,
+		static_cast<int32>(GetLocalRole()), DamageProxies.Num(),
+		ReplicatedEntities.Items.Num(), ClientVisualMap.Num());
+
+	for (const auto& Pair : DamageProxies)
+	{
+		if (const AHordeDamageProxyActor* Proxy = Pair.Value.Get())
+		{
+			UE_LOG(LogHordeReplication, Warning, TEXT("  NetID=%d %s"),
+				Pair.Key, *Proxy->GetDebugStateString());
+		}
+		else
+		{
+			UE_LOG(LogHordeReplication, Warning, TEXT("  NetID=%d <stale proxy pointer>"), Pair.Key);
+		}
 	}
 }
 
@@ -194,6 +486,7 @@ void AMassReplicationManager::OnClientEntityRemoved(int32 NetID)
 	}
 
 	ClientVisualMap.Remove(NetID);
+	DamageProxies.Remove(NetID);
 }
 
 void AMassReplicationManager::ApplyItemToVisual(const FHordeReplicatedMassItem& Item)
@@ -203,13 +496,36 @@ void AMassReplicationManager::ApplyItemToVisual(const FHordeReplicatedMassItem& 
 	Visual.ActionState = Item.ActionState;
 	Visual.TargetLocation = FVector(Item.Position);
 	Visual.TargetYaw = FRotator::DecompressAxisFromByte(Item.CompressedYaw);
+	Visual.HealthRatio = Item.HealthQuantized / 255.0f;
 
-	if (Visual.ISMInstanceIndex == INDEX_NONE)
+	// 首帧必须把插值起点放在真实出生点，否则强制高模模式下怪物会从 (0,0,0) 飞过来。
+	if (!Visual.bInitialized)
 	{
-		const FTransform InitialTransform(FRotator(0.0f, Visual.TargetYaw, 0.0f), Visual.TargetLocation);
 		Visual.CurrentLocation = Visual.TargetLocation;
 		Visual.CurrentYaw = Visual.TargetYaw;
+		Visual.bInitialized = true;
+	}
+
+	// 强制高模时完全不分配 ISM 实例，避免无网格的 ISM 参与批量更新。
+	if (!bForceHighResProxy && Visual.ISMInstanceIndex == INDEX_NONE)
+	{
+		const FTransform InitialTransform(FRotator(0.0f, Visual.TargetYaw, 0.0f), Visual.TargetLocation);
 		Visual.ISMInstanceIndex = AcquireISMInstance(Item.EnemyType, InitialTransform);
+	}
+
+	// 客户端兜底：FastArray 条目可能早于 DamageProxy 的 OnRep_NetID 到达，
+	// 或 DamageProxy BeginPlay 时 Manager 还没就绪。按 NetID 扫一次世界补注册，
+	// 保证武器射线命中用的碰撞体一定能被视觉插值驱动。
+	if (GetNetMode() != NM_DedicatedServer && !DamageProxies.Contains(Item.NetID))
+	{
+		for (TActorIterator<AHordeDamageProxyActor> It(GetWorld()); It; ++It)
+		{
+			if (It->GetHordeNetID() == Item.NetID)
+			{
+				DamageProxies.Add(Item.NetID, *It);
+				break;
+			}
+		}
 	}
 }
 
@@ -254,8 +570,45 @@ void AMassReplicationManager::TickClientVisualInterpolation(float DeltaTime)
 	for (auto& Pair : ClientVisualMap)
 	{
 		FHordeClientVisualState& State = Pair.Value;
-		State.CurrentLocation = FMath::VInterpTo(State.CurrentLocation, State.TargetLocation, DeltaTime, 15.0f);
-		State.CurrentYaw = FMath::FixedTurn(State.CurrentYaw, State.TargetYaw, DeltaTime * 540.0f);
+
+		// 位置：按服务器采样点做指数平滑，得到每帧连续的位移。
+		const FVector PreviousLocation = State.CurrentLocation;
+		State.CurrentLocation = FMath::VInterpTo(
+			State.CurrentLocation, State.TargetLocation, DeltaTime, VisualLocationInterpSpeed);
+
+		// 朝向：不要直接追服务器的离散 CompressedYaw（采样频率有限），
+		// 否则会「转一下、停一下」，且朝向瞬间到位、位置还在滑行，出现侧滑。
+		// 改用插值后的实际位移方向：它每帧都连续，再用有限角速度追踪。
+		// 静止/攻击时才慢速收敛到服务器朝向，保证面向玩家。
+		const FVector MoveDelta = State.CurrentLocation - PreviousLocation;
+		const bool bVisuallyMoving = MoveDelta.SizeSquared2D() > FMath::Square(YawFromMovementThreshold);
+		const float DesiredYaw = bVisuallyMoving ? MoveDelta.Rotation().Yaw : State.TargetYaw;
+		const float TurnRate = bVisuallyMoving ? VisualTurnRate : IdleTurnRate;
+		State.CurrentYaw = FMath::FixedTurn(State.CurrentYaw, DesiredYaw, DeltaTime * TurnRate);
+
+		// 伤害代理的碰撞体跟随插值后的视觉位置，保证「看到的模型」和「能打中的碰撞体」重合。
+		// Dedicated Server 不跑本 Tick，代理位置由 Mass Processor 直接驱动。
+		AHordeDamageProxyActor* DamageProxy = DamageProxies.FindRef(Pair.Key).Get();
+		if (!DamageProxy)
+		{
+			// 客户端 DamageProxy 的 BeginPlay / OnRep 可能早于 Manager 就绪，导致
+			// RegisterWithManager 一次失败后再也不重试，碰撞体会永远停在 (0,0,0)，
+			// 射线自然打不到怪物。只要映射缺失就扫一次世界补注册（成功即不再扫）。
+			for (TActorIterator<AHordeDamageProxyActor> It(GetWorld()); It; ++It)
+			{
+				if (It->GetHordeNetID() == Pair.Key)
+				{
+					DamageProxy = *It;
+					DamageProxies.Add(Pair.Key, *It);
+					break;
+				}
+			}
+		}
+
+		if (DamageProxy)
+		{
+			DamageProxy->ApplyClientVisualTransform(State.CurrentLocation, State.CurrentYaw);
+		}
 
 		UpdateEntityHydrationState(Pair.Key, State, LocalPlayerLocation);
 
@@ -289,7 +642,8 @@ void AMassReplicationManager::TickClientVisualInterpolation(float DeltaTime)
 
 void AMassReplicationManager::UpdateEntityHydrationState(int32 NetID, FHordeClientVisualState& VisualState, const FVector& LocalPlayerLoc)
 {
-	const bool bNeedsProxy = VisualState.ActionState == EHordeAIActionState::Dead
+	const bool bNeedsProxy = bForceHighResProxy
+		|| VisualState.ActionState == EHordeAIActionState::Dead
 		|| FVector::Dist2D(VisualState.CurrentLocation, LocalPlayerLoc) <= HydrationDistanceThreshold;
 
 	if (bNeedsProxy && !VisualState.HydratedProxyActor.IsValid())
@@ -393,7 +747,8 @@ AHordeProxyActor* AMassReplicationManager::AcquireProxy()
 
 	FActorSpawnParameters Params;
 	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
-	AHordeProxyActor* Proxy = GetWorld()->SpawnActor<AHordeProxyActor>(AHordeProxyActor::StaticClass(), Params);
+	UClass* ClassToSpawn = ProxyActorClass ? ProxyActorClass.Get() : AHordeProxyActor::StaticClass();
+	AHordeProxyActor* Proxy = GetWorld()->SpawnActor<AHordeProxyActor>(ClassToSpawn, Params);
 	if (Proxy)
 	{
 		Proxy->SetPoolActive(true);

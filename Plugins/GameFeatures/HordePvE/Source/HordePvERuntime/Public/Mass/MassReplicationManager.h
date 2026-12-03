@@ -9,8 +9,16 @@
 #include "MassReplicationManager.generated.h"
 
 class AHordeProxyActor;
+class AHordeDamageProxyActor;
 class UInstancedStaticMeshComponent;
 class UStaticMesh;
+
+/** 服务端等待 Mass Processor 消费的一次伤害上报 */
+struct FHordePendingDamage
+{
+	float Health = 0.0f;
+	float MaxHealth = 0.0f;
+};
 
 /** 客户端本地视觉插值与表现句柄 */
 struct FHordeClientVisualState
@@ -29,6 +37,12 @@ struct FHordeClientVisualState
 
 	/** 近距离升维时绑定的对象池代理 Actor */
 	TWeakObjectPtr<AHordeProxyActor> HydratedProxyActor = nullptr;
+
+	/** 是否已用第一条复制数据初始化插值起点，避免从世界原点飞过来 */
+	bool bInitialized = false;
+
+	/** 0~1，来自 FastArray 的 HealthQuantized；供血条 / 命中反馈使用 */
+	float HealthRatio = 1.0f;
 };
 
 /**
@@ -58,6 +72,37 @@ public:
 	int32 RegisterServerEntity(EHordeEnemyType Type, const FVector& InitPos, float InitYaw, float MaxHealth);
 	void UpdateServerEntity(int32 NetID, const FVector& NewPos, float NewYaw, EHordeAIActionState NewState, float HealthRatio);
 	void UnregisterServerEntity(int32 NetID);
+
+	/** 尸体停留时长（秒），死亡后延迟销毁 Entity 并回收代理 */
+	float GetCorpseLifetime() const { return CorpseLifetime; }
+
+	//-------------------------------------------------------------------------
+	// Lyra 伤害桥：DamageProxyActor <-> Mass Entity
+	//-------------------------------------------------------------------------
+
+	/** 服务端：为某个 NetID 生成（或复用）伤害代理 Actor */
+	AHordeDamageProxyActor* SpawnDamageProxy(int32 NetID, const FVector& Position, float MaxHealth);
+
+	/** 服务端：每帧把代理碰撞体放到 Entity 的真实位置 */
+	void UpdateDamageProxyTransform(int32 NetID, const FVector& Position, float Yaw);
+
+	/** 服务端：销毁伤害代理（UnregisterServerEntity 会自动调用） */
+	void DestroyDamageProxy(int32 NetID);
+
+	/** 两端：DamageProxy 用 replicated NetID 把自己登记进映射表 */
+	void RegisterDamageProxy(int32 NetID, AHordeDamageProxyActor* Proxy);
+
+	/** 服务端：LyraHealthComponent 回调上报当前血量 */
+	void ReportDamage(int32 NetID, float NewHealth, float MaxHealth);
+
+	/** 服务端：MassProcessor 每帧消费一次伤害，取出并清空 */
+	bool ConsumeDamage(int32 NetID, float& OutHealth, float& OutMaxHealth);
+
+	/** 调试：绕过武器射线，对所有伤害代理施加一次 Lyra 官方伤害 GE。只在权威端生效 */
+	void ApplyTestDamage(float Amount);
+
+	/** 调试：打印所有伤害代理的完整状态 */
+	void DumpDamageProxies() const;
 
 	//=========================================================================
 	// Client 端表现响应回调（由 FHordeReplicatedMassItem 调用）
@@ -102,6 +147,12 @@ protected:
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<AHordeProxyActor>> ProxyPool;
 
+	/** 两端：NetID -> 伤害代理。服务端持有 spawn 出来的 Actor，客户端由 OnRep_NetID 注册 */
+	TMap<int32, TWeakObjectPtr<AHordeDamageProxyActor>> DamageProxies;
+
+	/** 服务端：NetID -> 待 Mass Processor 消费的伤害 */
+	TMap<int32, FHordePendingDamage> ServerPendingDamage;
+
 	UPROPERTY(VisibleAnywhere, Category = "Horde|Representation")
 	TObjectPtr<UInstancedStaticMeshComponent> SwarmerISM;
 
@@ -121,7 +172,42 @@ protected:
 	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation")
 	TObjectPtr<UStaticMesh> BruiserMesh;
 
-	/** 升维阈值（800cm = 8m） */
+	/**
+	 * 调试期开关：true 时所有实体始终使用高模 Proxy 显示，跳过 ISM 远距离路径。
+	 * 验证单个怪物追击时保持开启；正式大规模时关闭，并给三个 ISM 配 StaticMesh。
+	 */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation")
+	bool bForceHighResProxy = true;
+
+	/** 可派生蓝图覆盖怪物模型与动画；为空时使用 C++ 默认 AHordeProxyActor */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation")
+	TSubclassOf<AHordeProxyActor> ProxyActorClass;
+
+	/** 移动时朝向追踪的最大角速度（度/秒）。默认 180，越大转身越硬。 */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation|Smoothing", meta = (ClampMin = "1.0"))
+	float VisualTurnRate = 180.0f;
+
+	/** 静止 / 攻击时朝服务器朝向收敛的角速度（度/秒） */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation|Smoothing", meta = (ClampMin = "1.0"))
+	float IdleTurnRate = 90.0f;
+
+	/** 每帧位移超过该值（cm）才用移动方向推导朝向，避免到位后方向抖动 */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation|Smoothing", meta = (ClampMin = "0.1"))
+	float YawFromMovementThreshold = 2.0f;
+
+	/** 客户端位置的指数平滑速度 */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation|Smoothing", meta = (ClampMin = "1.0"))
+	float VisualLocationInterpSpeed = 15.0f;
+
+	/** 升维阈值（800cm = 8m），仅在 bForceHighResProxy == false 时生效 */
 	UPROPERTY(EditDefaultsOnly, Category = "Horde|Representation", meta = (ClampMin = "0.0"))
 	float HydrationDistanceThreshold = 800.0f;
+
+	/** 死亡后尸体 / 伤害代理保留时长（秒），给客户端留出死亡动画时间 */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Damage", meta = (ClampMin = "0.1"))
+	float CorpseLifetime = 2.5f;
+
+	/** 可派生蓝图覆盖伤害代理（换怪物模型 / 物理资产 / 碰撞体尺寸） */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Damage")
+	TSubclassOf<AHordeDamageProxyActor> DamageProxyClass;
 };
