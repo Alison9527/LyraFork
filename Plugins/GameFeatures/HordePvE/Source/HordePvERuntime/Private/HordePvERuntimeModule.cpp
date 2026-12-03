@@ -2,18 +2,28 @@
 
 #include "HordePvERuntimeModule.h"
 
+#include "AI/HordePlayerTargetSubsystem.h"
+#include "MassTypeManager.h"
+
 #define LOCTEXT_NAMESPACE "FHordePvERuntimeModule"
+
+namespace
+{
+	// 静态注册进每个新建 FTypeManager，覆盖「模块已加载、但 WorldSubsystem 尚未 Initialize」的窗口期。
+	// 已存在的 EntityManager 由 UMassTickableSubsystemBase::Initialize 负责注册。
+	UE::Mass::FTypeManager::FStaticTypeRegistrationHandle GHordePlayerTargetSubsystemTypeRegistration;
+}
 
 void FHordePvERuntimeModule::StartupModule()
 {
-	// This code will execute after your module is loaded into memory;
-	// the exact timing is specified in the .uplugin file per-module
+	GHordePlayerTargetSubsystemTypeRegistration =
+		UE::Mass::FTypeManager::RegisterStaticType<UHordePlayerTargetSubsystem>();
 }
 
 void FHordePvERuntimeModule::ShutdownModule()
 {
-	// This function may be called during shutdown to clean up your module.
-	// For modules that support dynamic reloading, we call this function before unloading the module.
+	GHordePlayerTargetSubsystemTypeRegistration =
+		UE::Mass::FTypeManager::FStaticTypeRegistrationHandle();
 }
 
 #undef LOCTEXT_NAMESPACE

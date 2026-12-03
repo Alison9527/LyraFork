@@ -55,7 +55,13 @@ public class HordePvERuntime : ModuleRules
 				"MassLOD",
 				"MassSimulation",
 				"MassSignals",
-				"MassSpawner"
+				"MassSpawner",
+
+				// Mass AI 行为与状态树（自定义 Evaluator/Task/Condition 的基类）
+				"MassAIBehavior",
+				"MassNavMeshNavigation",
+				"NavCorridor",
+				"StateTreeModule"
 			}
 		);
 

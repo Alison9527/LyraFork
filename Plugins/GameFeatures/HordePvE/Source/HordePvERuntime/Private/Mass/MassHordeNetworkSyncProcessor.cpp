@@ -3,14 +3,18 @@
 #include "Mass/MassHordeNetworkSyncProcessor.h"
 
 #include "Engine/World.h"
+#include "DrawDebugHelpers.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "Mass/EntityFragments.h"
+#include "Mass/HordeMassAIFragments.h"
 #include "Mass/HordeMassFragments.h"
 #include "MassExecutionContext.h"
 #include "Mass/MassReplicationManager.h"
 #include "MassCommonTypes.h"
+#include "MassMovementFragments.h"
+#include "MassNavigationFragments.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MassHordeNetworkSyncProcessor)
 
@@ -32,6 +36,9 @@ void UMassHordeNetworkSyncProcessor::ConfigureQueries(const TSharedRef<FMassEnti
 	EntityQuery.AddRequirement<FHordeNetworkIDFragment>(EMassFragmentAccess::ReadWrite);
 	EntityQuery.AddRequirement<FHordeAIStateFragment>(EMassFragmentAccess::ReadOnly);
 	EntityQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FHordeTargetFragment>(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FMassVelocityFragment>(EMassFragmentAccess::ReadOnly);
+	EntityQuery.AddRequirement<FMassMoveTargetFragment>(EMassFragmentAccess::ReadOnly);
 }
 
 void UMassHordeNetworkSyncProcessor::Execute(FMassEntityManager& EntityManager, FMassExecutionContext& Context)
@@ -75,6 +82,9 @@ void UMassHordeNetworkSyncProcessor::Execute(FMassEntityManager& EntityManager, 
 		TArrayView<FHordeNetworkIDFragment> NetFragments = LocalContext.GetMutableFragmentView<FHordeNetworkIDFragment>();
 		TConstArrayView<FHordeAIStateFragment> AIStates = LocalContext.GetFragmentView<FHordeAIStateFragment>();
 		TConstArrayView<FTransformFragment> Transforms = LocalContext.GetFragmentView<FTransformFragment>();
+		TConstArrayView<FHordeTargetFragment> Targets = LocalContext.GetFragmentView<FHordeTargetFragment>();
+		TConstArrayView<FMassVelocityFragment> Velocities = LocalContext.GetFragmentView<FMassVelocityFragment>();
+		TConstArrayView<FMassMoveTargetFragment> MoveTargets = LocalContext.GetFragmentView<FMassMoveTargetFragment>();
 
 		for (int32 Index = 0; Index < NetFragments.Num(); ++Index)
 		{
@@ -82,12 +92,23 @@ void UMassHordeNetworkSyncProcessor::Execute(FMassEntityManager& EntityManager, 
 			const FHordeAIStateFragment& AI = AIStates[Index];
 			const FVector Position = Transforms[Index].GetTransform().GetLocation();
 			const float Yaw = Transforms[Index].GetTransform().Rotator().Yaw;
+			const FHordeTargetFragment& Target = Targets[Index];
+			const float Speed = Velocities[Index].Value.Size();
+			const FMassMoveTargetFragment& MoveTarget = MoveTargets[Index];
 
 			// 最近玩家距离决定同步频率
 			float MinDistSq = TNumericLimits<float>::Max();
+			FVector NearestPlayer = FVector::ZeroVector;
+			bool bHasPlayer = false;
 			for (const FVector& PlayerLoc : PlayerLocations)
 			{
-				MinDistSq = FMath::Min(MinDistSq, FVector::DistSquared2D(Position, PlayerLoc));
+				const float DistSq = FVector::DistSquared2D(Position, PlayerLoc);
+				if (DistSq < MinDistSq)
+				{
+					MinDistSq = DistSq;
+					NearestPlayer = PlayerLoc;
+					bHasPlayer = true;
+				}
 			}
 
 			EHordeNetLOD LOD = EHordeNetLOD::Far;
@@ -110,6 +131,9 @@ void UMassHordeNetworkSyncProcessor::Execute(FMassEntityManager& EntityManager, 
 				Net.LastSyncTime = ServerNow;
 				Net.LastSyncedActionState = AI.ActionState;
 				UE_LOG(LogHordeNetSync, Verbose, TEXT("Registered Mass entity NetID=%d Type=%d"), Net.NetID, static_cast<int32>(AI.EnemyType));
+
+				// 调试：注册瞬间画一个红球标记出生点
+				DrawDebugSphere(World, Position, 45.0f, 8, FColor::Red, false, 1.0f);
 				continue;
 			}
 
@@ -132,6 +156,22 @@ void UMassHordeNetworkSyncProcessor::Execute(FMassEntityManager& EntityManager, 
 			Net.LastSyncedActionState = AI.ActionState;
 			Net.NetLOD = LOD;
 			Net.bForceImmediateSync = false;
+
+			// 调试可视化：红球=实体位置，黄线=实体到最近玩家
+			DrawDebugSphere(World, Position, 45.0f, 8, FColor::Red, false, Interval);
+			if (bHasPlayer)
+			{
+				DrawDebugLine(World, Position, NearestPlayer, FColor::Yellow, false, Interval, 0, 2.0f);
+			}
+
+			UE_LOG(LogHordeNetSync, Log, TEXT("NetID=%d Pos=%s Action=%d PlayerDist=%.0f HasTarget=%d Speed=%.0f MoveSpd=%.0f MoveAction=%s ActionID=%d MoveStart=%.1f DistToGoal=%.0f"),
+				Net.NetID, *Position.ToString(), static_cast<int32>(AI.ActionState),
+				bHasPlayer ? FMath::Sqrt(MinDistSq) : -1.0f,
+				Target.bHasTarget ? 1 : 0, Speed,
+				MoveTarget.DesiredSpeed.Get(),
+				*UEnum::GetValueAsString(MoveTarget.GetCurrentAction()),
+				MoveTarget.GetCurrentActionID(),
+				MoveTarget.GetCurrentActionStartTime(), MoveTarget.DistanceToGoal);
 		}
 	});
 }
