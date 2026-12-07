@@ -1,6 +1,6 @@
 {
 	"FileVersion": 3,
-	"EngineAssociation": "{E649D423-4B0C-D775-C6F2-3988A374398D}",
+	"EngineAssociation": "5.8",
 	"Category": "",
 	"Description": "",
 	"Modules": [
@@ -270,7 +270,7 @@
 		},
 		{
 			"Name": "Reflex",
-			"Enabled": true
+			"Enabled": false
 		},
 		{
 			"Name": "ShooterCore",
