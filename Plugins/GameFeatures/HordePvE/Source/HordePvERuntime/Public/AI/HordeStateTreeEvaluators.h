@@ -4,7 +4,6 @@
 
 #include "MassNavigationTypes.h"
 #include "MassStateTreeTypes.h"
-
 #include "HordeStateTreeEvaluators.generated.h"
 
 struct FStateTreeExecutionContext;
