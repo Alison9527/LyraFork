@@ -3,6 +3,7 @@
 #include "Horde/HordeMassTestSpawner.h"
 
 #include "AI/HordeAILog.h"
+#include "Horde/HordeZombieSimulation.h"
 #include "Engine/World.h"
 #include "Mass/EntityHandle.h"
 #include "MassEntityConfigAsset.h"
@@ -17,25 +18,55 @@
 
 AHordeMassTestSpawner::AHordeMassTestSpawner()
 {
-	PrimaryActorTick.bCanEverTick = false;
+	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bStartWithTickEnabled = false;
+	PrimaryActorTick.bAllowTickOnDedicatedServer = true;
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
+	PrimaryActorTick.TickInterval = 0.05f;
+	WavePopulations = { 320, 640, 1024 };
 }
 
 void AHordeMassTestSpawner::BeginPlay()
 {
 	Super::BeginPlay();
 
-	if (bSpawnOnBeginPlay && HasAuthority())
+	// A non-replicating level actor can have ROLE_Authority even on a client.
+	if (bSpawnOnBeginPlay && HasAuthority() && GetNetMode() != NM_Client)
 	{
+		if (bUseZombieWaves && GetWorld()->GetMapName().EndsWith(TEXT("L_Expanse_Horde")))
+		{
+			ZombieSimulation = MakeShared<FHordeZombieSimulation>();
+			SetActorTickEnabled(true);
+			return;
+		}
 		SpawnHorde();
 	}
+}
+
+void AHordeMassTestSpawner::Tick(float DeltaSeconds)
+{
+	Super::Tick(DeltaSeconds);
+	if (ZombieSimulation && HasAuthority())
+	{
+		ZombieSimulation->Tick(*this, DeltaSeconds);
+	}
+}
+
+void AHordeMassTestSpawner::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (ZombieSimulation)
+	{
+		ZombieSimulation->Clear(*GetWorld());
+		ZombieSimulation.Reset();
+	}
+	Super::EndPlay(EndPlayReason);
 }
 
 int32 AHordeMassTestSpawner::SpawnHorde()
 {
 	UWorld* World = GetWorld();
-	if (!World)
+	if (!World || !HasAuthority() || GetNetMode() == NM_Client)
 	{
-		UE_LOG(LogHordeAI, Error, TEXT("[TestSpawner] No world available"));
 		return 0;
 	}
 

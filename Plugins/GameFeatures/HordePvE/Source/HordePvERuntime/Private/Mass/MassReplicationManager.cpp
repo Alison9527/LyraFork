@@ -3,16 +3,20 @@
 #include "Mass/MassReplicationManager.h"
 
 #include "AbilitySystemGlobals.h"
+#include "AbilitySystem/Attributes/LyraHealthSet.h"
+#include "AbilitySystem/LyraAbilitySystemComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "GameplayEffect.h"
 #include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
 #include "Mass/HordeDamageProxyActor.h"
 #include "Mass/HordeProxyActor.h"
+#include "Mass/HordeZombieVisuals.h"
 #include "Net/UnrealNetwork.h"
 #include "Physics/LyraCollisionChannels.h"
 
@@ -94,7 +98,7 @@ namespace
 
 	// 决定性诊断：用与 Lyra 武器完全相同的通道 / bTraceComplex 从本地玩家视角射一条线，
 	// 直接回答「开枪到底打中了谁」。GE 只会施加给 HitResult.GetActor() 的 ASC，
-	// 所以只要这里看不到 AHordeDamageProxyActor，就一定是射线没命中代理，而不是 GAS 坏了。
+	// 尸群命中管理器时读取 Hit.Item，旧版实体从独立代理读取 NetID。
 	static FAutoConsoleCommandWithWorldAndArgs GHordeDamageProbeCmd(
 		TEXT("horde.Damage.Probe"),
 		TEXT("Run a Lyra-identical weapon trace from the local player's view and dump every hit actor (class / NetID / ASC / blocking)."),
@@ -143,7 +147,7 @@ namespace
 					*GetNameSafe(HitActor),
 					HitActor ? *HitActor->GetClass()->GetName() : TEXT("None"),
 					HitActor ? *HitActor->GetActorLocation().ToString() : TEXT("None"),
-					DamageProxy ? DamageProxy->GetHordeNetID() : -1,
+					DamageProxy ? DamageProxy->GetHordeNetID() : (Cast<AMassReplicationManager>(HitActor) ? Hit.Item : INDEX_NONE),
 					*GetNameSafe(HitASC),
 					HitComp ? static_cast<int32>(HitComp->GetCollisionResponseToChannel(Lyra_TraceChannel_Weapon)) : -1);
 			}
@@ -164,6 +168,9 @@ AMassReplicationManager::AMassReplicationManager()
 	NetPriority = 3.0f;
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bAllowTickOnDedicatedServer = false;
+	ZombieVisuals = CreateDefaultSubobject<UHordeZombieVisuals>(TEXT("ZombieVisuals"));
+	ZombieASC = CreateDefaultSubobject<ULyraAbilitySystemComponent>(TEXT("ZombieASC"));
+	ZombieHealthSet = CreateDefaultSubobject<ULyraHealthSet>(TEXT("ZombieHealthSet"));
 
 	SwarmerISM = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("SwarmerISM"));
 	SpitterISM = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("SpitterISM"));
@@ -180,6 +187,12 @@ void AMassReplicationManager::BeginPlay()
 {
 	Super::BeginPlay();
 
+	ZombieASC->InitAbilityActorInfo(this, this);
+	if (HasAuthority())
+	{
+		ZombieHealthSet->OnHealthChanged.AddUObject(this, &ThisClass::OnZombieHealthChanged);
+	}
+
 	// ISM 组件在构造函数中创建，网格可在蓝图里指定
 	if (SwarmerISM && SwarmerMesh)  { SwarmerISM->SetStaticMesh(SwarmerMesh); }
 	if (SpitterISM && SpitterMesh)  { SpitterISM->SetStaticMesh(SpitterMesh); }
@@ -189,15 +202,6 @@ void AMassReplicationManager::BeginPlay()
 void AMassReplicationManager::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
-
-	// Listen Server 上服务端不会收到自己的 FastArray 回调，直接从权威数组喂本地视觉表
-	if (GetLocalRole() == ROLE_Authority && GetNetMode() != NM_DedicatedServer)
-	{
-		for (const FHordeReplicatedMassItem& Item : ReplicatedEntities.Items)
-		{
-			ApplyItemToVisual(Item);
-		}
-	}
 
 	TickClientVisualInterpolation(DeltaTime);
 }
@@ -227,12 +231,13 @@ AMassReplicationManager* AMassReplicationManager::Get(const UWorld* World)
 // Server
 //==============================================================================
 
-int32 AMassReplicationManager::RegisterServerEntity(EHordeEnemyType Type, const FVector& InitPos, float InitYaw, float MaxHealth)
+int32 AMassReplicationManager::RegisterServerEntity(EHordeEnemyType Type, const FVector& InitPos, float InitYaw, float MaxHealth, bool bZombie)
 {
 	const int32 NetID = NextNetID++;
 
 	FHordeReplicatedMassItem Item;
 	Item.NetID = NetID;
+	Item.bZombie = bZombie;
 	Item.EnemyType = Type;
 	Item.Position = InitPos;
 	Item.CompressedYaw = FRotator::CompressAxisToByte(InitYaw);
@@ -242,9 +247,17 @@ int32 AMassReplicationManager::RegisterServerEntity(EHordeEnemyType Type, const 
 	const int32 Index = ReplicatedEntities.Items.Add(Item);
 	ServerNetIDToIndexMap.Add(NetID, Index);
 	ReplicatedEntities.MarkItemDirty(ReplicatedEntities.Items[Index]);
+	// Standalone and listen servers do not receive their own FastArray callbacks.
+	if (GetNetMode() != NM_DedicatedServer)
+	{
+		ApplyItemToVisual(Item);
+	}
 
-	// 为每个 Entity 生成一个服务端权威的伤害代理，让 Lyra 武器射线有可命中的 AActor。
-	SpawnDamageProxy(NetID, InitPos, MaxHealth);
+	// Only legacy StateTree agents have a replicated damage actor per entity.
+	if (!bZombie)
+	{
+		SpawnDamageProxy(NetID, InitPos, MaxHealth);
+	}
 
 	return NetID;
 }
@@ -295,12 +308,64 @@ void AMassReplicationManager::UnregisterServerEntity(int32 NetID)
 	// 同步销毁 replicated 伤害代理，客户端 ActorChannel 会随之关闭。
 	DestroyDamageProxy(NetID);
 	ServerPendingDamage.Remove(NetID);
+	PendingZombieDamage.Remove(NetID);
 
 	// DS 上没有本地玩家，但 Listen Server 需要同步清理自己的视觉表
 	if (GetNetMode() != NM_DedicatedServer)
 	{
 		OnClientEntityRemoved(NetID);
 	}
+}
+
+UAbilitySystemComponent* AMassReplicationManager::GetAbilitySystemComponent() const
+{
+	return ZombieASC;
+}
+
+void AMassReplicationManager::OnZombieHealthChanged(AActor* InstigatorActor, AActor* Causer,
+	const FGameplayEffectSpec* Spec, float Magnitude, float OldValue, float NewValue)
+{
+	// LyraDamageExecution has already applied team rules and distance falloff. Keep
+	// the shared receiver ready for the next pellet even after a lethal impact.
+	// Setting the base attribute does not execute another gameplay effect.
+	if (!HasAuthority() || NewValue >= OldValue)
+	{
+		return;
+	}
+	ZombieASC->SetNumericAttributeBase(ULyraHealthSet::GetHealthAttribute(), ZombieHealthSet->GetMaxHealth());
+
+	const FHitResult* Hit = Spec ? Spec->GetContext().GetHitResult() : nullptr;
+	if (!Hit || Hit->GetActor() != this || !Hit->bBlockingHit || !FMath::IsFinite(Magnitude) || Magnitude <= 0.f)
+	{
+		return;
+	}
+
+	const int32* Index = ServerNetIDToIndexMap.Find(Hit->Item);
+	if (!Index)
+	{
+		return;
+	}
+	const FHordeReplicatedMassItem& Zombie = ReplicatedEntities.Items[*Index];
+	if (!Zombie.bZombie || Zombie.ActionState == EHordeAIActionState::Dead)
+	{
+		return;
+	}
+
+	// Do not depend on the client's transient capsule or its reusable mesh index.
+	// Allow for a far agent's 5 Hz updates, interpolation and normal network delay.
+	const FVector Offset = Hit->ImpactPoint - FVector(Zombie.Position);
+	if (Offset.ContainsNaN() || Offset.SizeSquared2D() > FMath::Square(250.0) || Offset.Z < -10.0 || Offset.Z > 200.0)
+	{
+		return;
+	}
+	PendingZombieDamage.FindOrAdd(Zombie.NetID) += Magnitude;
+}
+
+float AMassReplicationManager::ConsumeZombieDamage(int32 NetID)
+{
+	float Damage = 0.f;
+	PendingZombieDamage.RemoveAndCopyValue(NetID, Damage);
+	return Damage;
 }
 
 //==============================================================================
@@ -347,7 +412,7 @@ AHordeDamageProxyActor* AMassReplicationManager::SpawnDamageProxy(int32 NetID, c
 
 	UGameplayStatics::FinishSpawningActor(Proxy, SpawnTransform);
 
-	UE_LOG(LogHordeReplication, Log, TEXT("Spawned damage proxy NetID=%d MaxHealth=%.1f at %s"),
+	UE_LOG(LogHordeReplication, Verbose, TEXT("Spawned damage proxy NetID=%d MaxHealth=%.1f at %s"),
 		NetID, MaxHealth, *Position.ToString());
 	return Proxy;
 }
@@ -476,6 +541,10 @@ void AMassReplicationManager::OnClientEntityRemoved(int32 NetID)
 		return;
 	}
 
+	if (VisualState->bZombie)
+	{
+		ZombieVisuals->HideZombie(NetID);
+	}
 	if (VisualState->HydratedProxyActor.IsValid())
 	{
 		ReleaseProxy(VisualState->HydratedProxyActor.Get());
@@ -492,6 +561,7 @@ void AMassReplicationManager::OnClientEntityRemoved(int32 NetID)
 void AMassReplicationManager::ApplyItemToVisual(const FHordeReplicatedMassItem& Item)
 {
 	FHordeClientVisualState& Visual = ClientVisualMap.FindOrAdd(Item.NetID);
+	Visual.bZombie = Item.bZombie;
 	Visual.EnemyType = Item.EnemyType;
 	Visual.ActionState = Item.ActionState;
 	Visual.TargetLocation = FVector(Item.Position);
@@ -504,6 +574,11 @@ void AMassReplicationManager::ApplyItemToVisual(const FHordeReplicatedMassItem& 
 		Visual.CurrentLocation = Visual.TargetLocation;
 		Visual.CurrentYaw = Visual.TargetYaw;
 		Visual.bInitialized = true;
+	}
+
+	if (Item.bZombie)
+	{
+		return;
 	}
 
 	// 强制高模时完全不分配 ISM 实例，避免无网格的 ISM 参与批量更新。
@@ -586,6 +661,13 @@ void AMassReplicationManager::TickClientVisualInterpolation(float DeltaTime)
 		const float TurnRate = bVisuallyMoving ? VisualTurnRate : IdleTurnRate;
 		State.CurrentYaw = FMath::FixedTurn(State.CurrentYaw, DesiredYaw, DeltaTime * TurnRate);
 
+		if (State.bZombie)
+		{
+			ZombieVisuals->ShowZombie(Pair.Key, State.CurrentLocation, State.CurrentYaw, State.ActionState,
+				FVector::DistSquared(State.CurrentLocation, LocalPlayerLocation));
+			continue;
+		}
+
 		// 伤害代理的碰撞体跟随插值后的视觉位置，保证「看到的模型」和「能打中的碰撞体」重合。
 		// Dedicated Server 不跑本 Tick，代理位置由 Mass Processor 直接驱动。
 		AHordeDamageProxyActor* DamageProxy = DamageProxies.FindRef(Pair.Key).Get();
@@ -625,6 +707,8 @@ void AMassReplicationManager::TickClientVisualInterpolation(float DeltaTime)
 				FTransform(FRotator(0.0f, State.CurrentYaw, 0.0f), State.CurrentLocation);
 		}
 	}
+
+	ZombieVisuals->FinishFrame();
 
 	// 单次批量提交至 GPU 缓冲，避免逐实例触发渲染线程脏标记
 	for (int32 TypeIndex = 0; TypeIndex < 3; ++TypeIndex)

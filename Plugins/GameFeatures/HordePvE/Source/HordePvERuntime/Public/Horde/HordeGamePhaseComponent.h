@@ -53,6 +53,8 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Horde|Phase")
 	float GetRemainingPhaseTime() const;
 
+	EHordeGamePhase GetCurrentPhase() const { return CurrentPhase; }
+
 	/** 当前波次，1 ~ WaveDurations.Num()；非战斗阶段保留上一波的值 */
 	UFUNCTION(BlueprintPure, Category = "Horde|Phase")
 	int32 GetCurrentWaveIndex() const { return CurrentWaveIndex; }

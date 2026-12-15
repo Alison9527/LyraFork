@@ -8,6 +8,7 @@
 #include "GameFramework/Controller.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
+#include "Player/LyraPlayerState.h"
 #include "Engine/World.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(HordeGameMode)
@@ -18,6 +19,21 @@ AHordeGameMode::AHordeGameMode(const FObjectInitializer& ObjectInitializer)
 	// ALyraGameMode 构造函数里也是这么设置的；这里改成我们的 GameState，
 	// 由它自带 UHordePlayerSpawningManagerComponent，无需 Experience 额外挂组件。
 	GameStateClass = AHordeGameState::StaticClass();
+}
+
+void AHordeGameMode::GenericPlayerInitialization(AController* NewPlayer)
+{
+	// This experience has no team creation component. Lyra requires a team on the
+	// shooter before it can damage an unaffiliated target with an ability system.
+	if (APlayerController* PC = Cast<APlayerController>(NewPlayer))
+	{
+		ALyraPlayerState* State = PC->GetPlayerState<ALyraPlayerState>();
+		if (State && !State->IsOnlyASpectator() && State->GetGenericTeamId() == FGenericTeamId::NoTeam)
+		{
+			State->SetGenericTeamId(FGenericTeamId(0));
+		}
+	}
+	Super::GenericPlayerInitialization(NewPlayer);
 }
 
 void AHordeGameMode::RespawnAllDeadPlayers()

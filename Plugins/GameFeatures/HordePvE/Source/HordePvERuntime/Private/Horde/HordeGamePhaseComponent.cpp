@@ -48,7 +48,16 @@ void UHordeGamePhaseComponent::BeginPlay()
 			GameState ? GameState->PlayerArray.Num() : -1, RequiredPlayers,
 			static_cast<int32>(GetNetMode()));
 
-		TransitionToPhase(EHordeGamePhase::WaitingForPlayers);
+		// CurrentPhase already defaults to WaitingForPlayers, so TransitionToPhase
+		// would return without setting a deadline. Skip matchmaking in solo PIE.
+		if (GetNetMode() == NM_Standalone)
+		{
+			TransitionToPhase(EHordeGamePhase::Warmup);
+		}
+		else
+		{
+			SetPhaseEndTime(WaitingForPlayersTimeout);
+		}
 	}
 	else
 	{

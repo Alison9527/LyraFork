@@ -8,10 +8,10 @@
 #include "HordeMassTestSpawner.generated.h"
 
 class UMassEntityConfigAsset;
+class FHordeZombieSimulation;
 
 /**
- * 测试用生成器：BeginPlay 时在自身位置生成 N 个 Mass 怪物实体。
- * 用于“先只生成 1 个怪物验证移动方向”的最小闭环。
+ * Expanse 波次生成器。关闭尸群模式时仍可使用原来的 EntityConfig 测试路径。
  */
 UCLASS()
 class HORDEPVERUNTIME_API AHordeMassTestSpawner : public AActor
@@ -20,6 +20,17 @@ class HORDEPVERUNTIME_API AHordeMassTestSpawner : public AActor
 
 public:
 	AHordeMassTestSpawner();
+
+	/** Only active on L_Expanse_Horde. Uses the existing level instance. */
+	UPROPERTY(EditAnywhere, Category = "Horde|Zombie Waves")
+	bool bUseZombieWaves = true;
+
+	/** Desired simultaneous population of each wave, including lingering corpses. */
+	UPROPERTY(EditAnywhere, Category = "Horde|Zombie Waves")
+	TArray<int32> WavePopulations;
+
+	UPROPERTY(EditAnywhere, Category = "Horde|Zombie Waves", meta=(ClampMin="1", ClampMax="500"))
+	int32 SpawnPerSecond = 100;
 
 	/** 怪物实体配置资产（MassEntityConfigAsset） */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Horde|Test Spawn")
@@ -39,6 +50,11 @@ public:
 
 protected:
 	virtual void BeginPlay() override;
+	virtual void Tick(float DeltaSeconds) override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+private:
+	TSharedPtr<FHordeZombieSimulation> ZombieSimulation;
 
 public:
 	/** 立即按当前配置生成怪物，返回实际生成数量 */

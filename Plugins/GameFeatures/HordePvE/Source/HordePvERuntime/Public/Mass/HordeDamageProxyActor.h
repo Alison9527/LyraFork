@@ -17,7 +17,7 @@ class UPhysicsAsset;
 class USkeletalMesh;
 
 /**
- * 服务端权威的「伤害代理」，是 Mass Entity 与 Lyra GAS 伤害系统之间的桥。
+ * 旧版 StateTree 测试实体的伤害代理。尸群使用 AMassReplicationManager 上的共享 ASC。
  *
  * Lyra 的武器射线在客户端本地执行（bTraceComplex=true，通道
  * Lyra_TraceChannel_Weapon），命中结果通过 TargetData RPC 发到服务器，
@@ -29,7 +29,7 @@ class USkeletalMesh;
  *   - 挂 ULyraAbilitySystemComponent + ULyraHealthSet + ULyraHealthComponent，
  *     伤害完全走 Lyra 的 DamageExecution / HealthSet；
  *   - 不实现队伍接口：LyraTeamSubsystem::CanCauseDamage 在目标无队伍时，
- *     只要目标带 ASC 就允许伤害（Lyra 源码里的 target dummy 后门）。
+ *     要求攻击者已分队且目标带 ASC。
  *
  * HealthComponent 的 OnHealthChanged 只在服务端上报给
  * AMassReplicationManager，由 Mass 同步处理器消费，避免跨系统直接写 Fragment。

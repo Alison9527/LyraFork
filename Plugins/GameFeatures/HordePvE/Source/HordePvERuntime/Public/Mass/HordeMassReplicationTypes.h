@@ -25,6 +25,9 @@ struct HORDEPVERUNTIME_API FHordeReplicatedMassItem : public FFastArraySerialize
 	int32 NetID = 0;
 
 	UPROPERTY()
+	bool bZombie = false;
+
+	UPROPERTY()
 	EHordeEnemyType EnemyType = EHordeEnemyType::Swarmer;
 
 	/** 量化坐标，0.1cm 精度 */

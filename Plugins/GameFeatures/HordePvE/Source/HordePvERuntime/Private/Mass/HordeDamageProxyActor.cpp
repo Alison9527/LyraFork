@@ -208,8 +208,7 @@ void AHordeDamageProxyActor::BeginPlay()
 		}
 	}
 
-	// 无论哪一端都打印一次：如果连这行都没有，说明 DLL 没更新 / 代理根本没生成。
-	UE_LOG(LogHordeDamage, Warning, TEXT("[Init] %s"), *GetDebugStateString());
+	UE_LOG(LogHordeDamage, Verbose, TEXT("[Init] %s"), *GetDebugStateString());
 
 	RegisterWithManager();
 }
@@ -272,10 +271,7 @@ void AHordeDamageProxyActor::HandleHealthChanged(ULyraHealthComponent* InHealthC
 {
 	const float MaxHealth = InHealthComponent ? InHealthComponent->GetMaxHealth() : InitialMaxHealth;
 
-	// 日志先打、判断在后：初始化时那次「80 -> 80」广播也要可见，
-	// 用来确认 ASC / HealthSet / HealthComponent 委托这条链路是通的。
-	// 用 Warning 级别，避免被 Output Log 的 Log 级别过滤掉。
-	UE_LOG(LogHordeDamage, Warning,
+	UE_LOG(LogHordeDamage, Verbose,
 		TEXT("NetID=%d Health %.1f -> %.1f / %.1f (Instigator=%s, Authority=%d, Role=%d)"),
 		HordeNetID, OldValue, NewValue, MaxHealth, *GetNameSafe(DamageInstigator),
 		HasAuthority() ? 1 : 0, static_cast<int32>(GetLocalRole()));

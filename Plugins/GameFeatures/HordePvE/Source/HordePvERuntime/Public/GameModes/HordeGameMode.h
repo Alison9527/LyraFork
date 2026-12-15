@@ -21,6 +21,8 @@ class HORDEPVERUNTIME_API AHordeGameMode : public ALyraGameMode
 public:
 	AHordeGameMode(const FObjectInitializer& ObjectInitializer = FObjectInitializer::Get());
 
+	virtual void GenericPlayerInitialization(AController* NewPlayer) override;
+
 	/** 休整期调用：清理尸体 Pawn 并让阵亡玩家重新走 ChoosePlayerStart 流程 */
 	UFUNCTION(BlueprintCallable, BlueprintAuthorityOnly, Category = "Horde|GameMode")
 	void RespawnAllDeadPlayers();

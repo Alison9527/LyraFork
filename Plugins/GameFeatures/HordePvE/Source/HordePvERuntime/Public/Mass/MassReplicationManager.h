@@ -3,6 +3,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "AbilitySystemInterface.h"
 #include "GameFramework/Actor.h"
 
 #include "Mass/HordeMassReplicationTypes.h"
@@ -12,6 +13,10 @@ class AHordeProxyActor;
 class AHordeDamageProxyActor;
 class UInstancedStaticMeshComponent;
 class UStaticMesh;
+class UHordeZombieVisuals;
+class ULyraAbilitySystemComponent;
+class ULyraHealthSet;
+struct FGameplayEffectSpec;
 
 /** 服务端等待 Mass Processor 消费的一次伤害上报 */
 struct FHordePendingDamage
@@ -23,6 +28,7 @@ struct FHordePendingDamage
 /** 客户端本地视觉插值与表现句柄 */
 struct FHordeClientVisualState
 {
+	bool bZombie = false;
 	EHordeEnemyType EnemyType = EHordeEnemyType::Swarmer;
 	EHordeAIActionState ActionState = EHordeAIActionState::Chase;
 
@@ -50,7 +56,7 @@ struct FHordeClientVisualState
  * 关闭距离裁剪（bAlwaysRelevant），内部按玩家视距自行做 LOD 频率控制。
  */
 UCLASS()
-class HORDEPVERUNTIME_API AMassReplicationManager : public AActor
+class HORDEPVERUNTIME_API AMassReplicationManager : public AActor, public IAbilitySystemInterface
 {
 	GENERATED_BODY()
 
@@ -66,10 +72,14 @@ public:
 	/** 获取当前世界单例 */
 	static AMassReplicationManager* Get(const UWorld* World);
 
+	// Visible zombies share one GAS target. Only the Mass fragments own individual health.
+	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+	float ConsumeZombieDamage(int32 NetID);
+
 	//=========================================================================
 	// Server 端数据写入接口（由 MassProcessor 调用）
 	//=========================================================================
-	int32 RegisterServerEntity(EHordeEnemyType Type, const FVector& InitPos, float InitYaw, float MaxHealth);
+	int32 RegisterServerEntity(EHordeEnemyType Type, const FVector& InitPos, float InitYaw, float MaxHealth, bool bZombie = false);
 	void UpdateServerEntity(int32 NetID, const FVector& NewPos, float NewYaw, EHordeAIActionState NewState, float HealthRatio);
 	void UnregisterServerEntity(int32 NetID);
 
@@ -130,8 +140,23 @@ protected:
 	void ReleaseProxy(AHordeProxyActor* Proxy);
 
 protected:
+	void OnZombieHealthChanged(AActor* InstigatorActor, AActor* Causer, const FGameplayEffectSpec* Spec,
+		float Magnitude, float OldValue, float NewValue);
+
+	UPROPERTY(VisibleAnywhere, Category = "Horde|Damage")
+	TObjectPtr<ULyraAbilitySystemComponent> ZombieASC;
+
+	UPROPERTY()
+	TObjectPtr<ULyraHealthSet> ZombieHealthSet;
+
+	// Sum all impacts, including multiple pellets between two Mass steps.
+	TMap<int32, float> PendingZombieDamage;
+
 	UPROPERTY(Replicated)
 	FHordeReplicatedMassArray ReplicatedEntities;
+
+	UPROPERTY(VisibleAnywhere, Category = "Horde|Representation")
+	TObjectPtr<UHordeZombieVisuals> ZombieVisuals;
 
 	/** Server: NetID -> ReplicatedEntities.Items 数组下标 */
 	TMap<int32, int32> ServerNetIDToIndexMap;
