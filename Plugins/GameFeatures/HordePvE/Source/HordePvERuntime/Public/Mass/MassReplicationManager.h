@@ -5,6 +5,7 @@
 #include "CoreMinimal.h"
 #include "AbilitySystemInterface.h"
 #include "GameFramework/Actor.h"
+#include "Teams/LyraTeamAgentInterface.h"
 
 #include "Mass/HordeMassReplicationTypes.h"
 #include "MassReplicationManager.generated.h"
@@ -15,7 +16,9 @@ class UInstancedStaticMeshComponent;
 class UStaticMesh;
 class UHordeZombieVisuals;
 class ULyraAbilitySystemComponent;
+class ULyraCombatSet;
 class ULyraHealthSet;
+class UGameplayEffect;
 struct FGameplayEffectSpec;
 
 /** 服务端等待 Mass Processor 消费的一次伤害上报 */
@@ -56,7 +59,7 @@ struct FHordeClientVisualState
  * 关闭距离裁剪（bAlwaysRelevant），内部按玩家视距自行做 LOD 频率控制。
  */
 UCLASS()
-class HORDEPVERUNTIME_API AMassReplicationManager : public AActor, public IAbilitySystemInterface
+class HORDEPVERUNTIME_API AMassReplicationManager : public AActor, public IAbilitySystemInterface, public ILyraTeamAgentInterface
 {
 	GENERATED_BODY()
 
@@ -72,8 +75,11 @@ public:
 	/** 获取当前世界单例 */
 	static AMassReplicationManager* Get(const UWorld* World);
 
-	// Visible zombies share one GAS target. Only the Mass fragments own individual health.
+	// The horde is a single GAS source and team. Individual health lives in Mass.
 	virtual UAbilitySystemComponent* GetAbilitySystemComponent() const override;
+	virtual FGenericTeamId GetGenericTeamId() const override { return FGenericTeamId(1); }
+	virtual FOnLyraTeamIndexChangedDelegate* GetOnTeamIndexChangedDelegate() override { return &TeamChanged; }
+	bool ApplyZombieMeleeDamage(APawn& Target, int32 AttackerID, const FVector& Origin, float Damage);
 	float ConsumeZombieDamage(int32 NetID);
 
 	//=========================================================================
@@ -148,6 +154,16 @@ protected:
 
 	UPROPERTY()
 	TObjectPtr<ULyraHealthSet> ZombieHealthSet;
+
+	UPROPERTY()
+	TObjectPtr<ULyraCombatSet> ZombieCombatSet;
+
+	/** Instant Lyra damage effect accepting SetByCaller.Damage. */
+	UPROPERTY(EditDefaultsOnly, Category = "Horde|Damage")
+	TSubclassOf<UGameplayEffect> ZombieMeleeEffect;
+
+	UPROPERTY()
+	FOnLyraTeamIndexChangedDelegate TeamChanged;
 
 	// Sum all impacts, including multiple pellets between two Mass steps.
 	TMap<int32, float> PendingZombieDamage;

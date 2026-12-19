@@ -3,7 +3,9 @@
 #include "Horde/HordeGamePhaseComponent.h"
 
 #include "AbilitySystemComponent.h"
+#include "Blueprint/UserWidget.h"
 #include "Engine/GameInstance.h"
+#include "Engine/LocalPlayer.h"
 #include "Engine/World.h"
 #include "GameFramework/Actor.h"
 #include "GameFramework/GameModeBase.h"
@@ -15,6 +17,7 @@
 #include "Character/LyraHealthComponent.h"
 #include "GameplayEffect.h"
 #include "Net/UnrealNetwork.h"
+#include "UObject/ConstructorHelpers.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(HordeGamePhaseComponent)
 
@@ -30,6 +33,11 @@ UHordeGamePhaseComponent::UHordeGamePhaseComponent(const FObjectInitializer& Obj
 	PrimaryComponentTick.bAllowTickOnDedicatedServer = true;
 
 	WaveDurations = { 60.0f, 75.0f, 90.0f };
+
+	// The Horde experience doesn't include the full Shooter HUD. Use its
+	// existing health widget, which binds to possession and Lyra health changes.
+	static ConstructorHelpers::FClassFinder<UUserWidget> HealthBar(TEXT("/Game/UI/Hud/W_Healthbar"));
+	HealthBarClass = HealthBar.Class;
 }
 
 void UHordeGamePhaseComponent::BeginPlay()
@@ -65,6 +73,64 @@ void UHordeGamePhaseComponent::BeginPlay()
 	}
 }
 
+void UHordeGamePhaseComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	for (UUserWidget* Bar : HealthBars)
+	{
+		if (IsValid(Bar))
+		{
+			Bar->RemoveFromParent();
+		}
+	}
+	HealthBars.Reset();
+	Super::EndPlay(EndPlayReason);
+}
+
+void UHordeGamePhaseComponent::UpdatePlayerHealthBars()
+{
+	UGameInstance* Game = GetWorld()->GetGameInstance();
+	if (!Game || !HealthBarClass || !Game->GetGameViewportClient())
+	{
+		return;
+	}
+	HealthBars.RemoveAll([](UUserWidget* Bar)
+	{
+		if (!IsValid(Bar))
+		{
+			return true;
+		}
+		if (!Bar->GetOwningPlayer() || !Bar->IsInViewport())
+		{
+			Bar->RemoveFromParent();
+			return true;
+		}
+		return false;
+	});
+	for (ULocalPlayer* Local : Game->GetLocalPlayers())
+	{
+		APlayerController* PC = Local ? Local->GetPlayerController(GetWorld()) : nullptr;
+		if (!PC || !PC->GetPawn() || HealthBars.ContainsByPredicate(
+			[PC](const UUserWidget* Bar) { return Bar->GetOwningPlayer() == PC; }))
+		{
+			continue;
+		}
+		const ULyraHealthComponent* Health = ULyraHealthComponent::FindHealthComponent(PC->GetPawn());
+		if (!Health || Health->GetMaxHealth() <= 0.f)
+		{
+			continue;
+		}
+		UUserWidget* Bar = CreateWidget<UUserWidget>(PC, HealthBarClass);
+		if (Bar && Bar->AddToPlayerScreen())
+		{
+			Bar->SetPositionInViewport(FVector2D(40.f, -36.f), false);
+			Bar->SetAnchorsInViewport(FAnchors(0.f, 1.f));
+			Bar->SetAlignmentInViewport(FVector2D(0.f, 1.f));
+			Bar->SetVisibility(ESlateVisibility::HitTestInvisible);
+			HealthBars.Add(Bar);
+		}
+	}
+}
+
 void UHordeGamePhaseComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -72,6 +138,7 @@ void UHordeGamePhaseComponent::TickComponent(float DeltaTime, ELevelTick TickTyp
 	// Dedicated Server 没有视口，打印没有意义；Listen Server / 单机 / 客户端都显示。
 	if (GetNetMode() != NM_DedicatedServer && GEngine)
 	{
+		UpdatePlayerHealthBars();
 		DrawScreenDebugOverlay();
 	}
 

@@ -23,8 +23,8 @@ AHordeGameMode::AHordeGameMode(const FObjectInitializer& ObjectInitializer)
 
 void AHordeGameMode::GenericPlayerInitialization(AController* NewPlayer)
 {
-	// This experience has no team creation component. Lyra requires a team on the
-	// shooter before it can damage an unaffiliated target with an ability system.
+	// No team creation component in this experience. Players cooperate on
+	// team 0 and the zombie manager represents team 1 for Lyra damage rules.
 	if (APlayerController* PC = Cast<APlayerController>(NewPlayer))
 	{
 		ALyraPlayerState* State = PC->GetPlayerState<ALyraPlayerState>();

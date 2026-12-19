@@ -2,9 +2,12 @@
 
 #include "AI/HordeCrowdField.h"
 
+#include "AI/HordeAILog.h"
 #include "CollisionQueryParams.h"
 #include "CollisionShape.h"
 #include "Engine/World.h"
+#include "EngineUtils.h"
+#include "GameFramework/Pawn.h"
 
 int32 FHordeCrowdField::CellAt(const FVector& Point)
 {
@@ -37,6 +40,12 @@ bool FHordeCrowdField::Prepare(UWorld& World)
 	// for agent clearance. Empty tiles require just one physics query for all 64 cells.
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(HordeCrowdField), false);
 	Params.MobilityType = EQueryMobilityType::Static;
+	// A stationary pawn can still be returned by a Chaos overlap. Never bake
+	// players into the arena, especially the 3x3 cells around the initial goal.
+	for (TActorIterator<APawn> It(&World); It; ++It)
+	{
+		Params.AddIgnoredActor(*It);
+	}
 	auto IsBlocked = [&](const FVector& Base, int32 Columns, int32 Rows)
 	{
 		const FVector Extent(Columns * CellSize * 0.5 + 26.0, Rows * CellSize * 0.5 + 26.0, 83.0);
@@ -149,6 +158,7 @@ void FHordeCrowdField::SetGoals(TConstArrayView<FVector> Feet)
 			}
 		}
 	}
+	UE_LOG(LogHordeAI, Verbose, TEXT("[Zombie] Goals=%d reachable cells=%d"), GoalCells.Num(), Frontier.Num());
 }
 
 bool FHordeCrowdField::IsReachable(const FVector& Position) const

@@ -11,6 +11,31 @@
 
 class UPhysicalMaterial;
 
+/** Local camera response per committed shot, independent of projectile count and spread. */
+USTRUCT(BlueprintType)
+struct FLyraViewRecoilSettings
+{
+	GENERATED_BODY()
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0", Units="deg"))
+	float PitchPerShot = 0.85f;
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0", Units="deg"))
+	float YawVariation = 0.22f;
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0", Units="deg"))
+	float MaxPitch = 6.f;
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0", Units="s"))
+	float RecoveryDelay = 0.16f;
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0.1"))
+	float RecoverySpeed = 10.f;
+
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ClampMin="0", ClampMax="1"))
+	float AimingMultiplier = 0.6f;
+};
+
 /**
  * ULyraRangedWeaponInstance
  *
@@ -69,6 +94,9 @@ public:
 	}
 
 protected:
+	UPROPERTY(EditDefaultsOnly, Category="Recoil", meta=(ShowOnlyInnerProperties))
+	FLyraViewRecoilSettings ViewRecoil;
+
 #if WITH_EDITORONLY_DATA
 	UPROPERTY(VisibleAnywhere, Category = "Spread|Fire Params")
 	float Debug_MinHeat = 0.0f;
@@ -223,6 +251,7 @@ public:
 	//~End of ULyraEquipmentInstance interface
 
 	void AddSpread();
+	void AddViewRecoil();
 
 	//~ILyraAbilitySourceInterface interface
 	virtual float GetDistanceAttenuation(float Distance, const FGameplayTagContainer* SourceTags = nullptr, const FGameplayTagContainer* TargetTags = nullptr) const override;
@@ -230,6 +259,7 @@ public:
 	//~End of ILyraAbilitySourceInterface interface
 
 private:
+	float GetAimingAlpha() const;
 	void ComputeSpreadRange(float& MinSpread, float& MaxSpread);
 	void ComputeHeatRange(float& MinHeat, float& MaxHeat);
 

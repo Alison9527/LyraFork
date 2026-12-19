@@ -2,27 +2,21 @@
 
 #include "Horde/HordeZombieSimulation.h"
 
-#include "AbilitySystemComponent.h"
-#include "AbilitySystemGlobals.h"
 #include "AI/HordeAILog.h"
 #include "Character/LyraHealthComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/GameStateBase.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
-#include "GameplayEffect.h"
 #include "HAL/IConsoleManager.h"
 #include "Horde/HordeGamePhaseComponent.h"
 #include "Horde/HordeMassTestSpawner.h"
-#include "LyraGameplayTags.h"
 #include "Mass/EntityFragments.h"
 #include "Mass/MassReplicationManager.h"
 #include "MassCommandBuffer.h"
 #include "MassEntityManager.h"
 #include "MassEntitySubsystem.h"
 #include "MassExecutionContext.h"
-#include "System/LyraAssetManager.h"
-#include "System/LyraGameData.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(HordeZombieSimulation)
 
@@ -36,6 +30,7 @@ namespace HordeZombie
 		TEXT("Damage per completed melee swing; 0 for spectator demos."));
 
 	constexpr float Spacing = 72.f;
+	constexpr float PlayerHitInterval = 0.85f;
 	FIntPoint Cell(const FVector& P)
 	{
 		return FIntPoint(FMath::FloorToInt(P.X / Spacing), FMath::FloorToInt(P.Y / Spacing));
@@ -113,7 +108,7 @@ void FHordeZombieSimulation::Tick(AHordeMassTestSpawner& Spawner, float DeltaSec
 		const int32 Override = HordeZombie::WaveOverride.GetValueOnGameThread();
 		Population = FMath::Clamp(Override > 0 ? Override : Requested, 0,
 			FMath::Clamp(HordeZombie::PopulationLimit.GetValueOnGameThread(), 0, 2048));
-		UE_LOG(LogHordeAI, Display, TEXT("[Zombie] Wave %d: target population %d"), Wave, Population);
+		UE_LOG(LogHordeAI, Display, TEXT("[Zombie] Wave %d: target population %d, players=%d"), Wave, Population, Goals.Num());
 	}
 
 	const float Dt = FMath::Clamp(DeltaSeconds, 0.f, 0.1f);
@@ -157,6 +152,7 @@ void FHordeZombieSimulation::SpawnBatch(FMassEntityManager& Entities, AMassRepli
 
 	TArray<FMassEntityHandle> Created;
 	const auto Creation = Entities.BatchCreateEntities(Archetype, Locations.Num(), Created);
+	UE_LOG(LogHordeAI, VeryVerbose, TEXT("[Zombie] Spawned %d, total=%d"), Created.Num(), Members.Num() + Created.Num());
 	for (int32 Index = 0; Index < Created.Num(); ++Index)
 	{
 		const FVector& Feet = Locations[Index];
@@ -216,7 +212,16 @@ void FHordeZombieSimulation::Step(FMassEntityManager& Entities, AMassReplication
 	Neighbors.Reset();
 	Grid.Reset();
 	TArray<int32> Expired;
-	TArray<int32, TInlineAllocator<8>> Strikes;
+	// At most one ready swing per player. Retain its source after the Mass query
+	// so a lethal GameplayEffect can safely trigger abilities and pawn teardown.
+	struct FStrike
+	{
+		int32 AttackerID = 0;
+		FVector Origin = FVector::ZeroVector;
+	};
+	TArray<FStrike, TInlineAllocator<8>> Strikes;
+	Strikes.SetNum(Players.Num());
+	const float MeleeDamage = HordeZombie::StrikeDamage.GetValueOnGameThread();
 
 	Query->ForEachEntityChunk(Context, [&](FMassExecutionContext& Chunk)
 	{
@@ -305,12 +310,17 @@ void FHordeZombieSimulation::Step(FMassEntityManager& Entities, AMassReplication
 				if (Agent.StrikeTime > 0.f && Now >= Agent.StrikeTime)
 				{
 					Agent.StrikeTime = 0.f;
-					const FVector Chest = Feet + FVector(0., 0., 90.);
-					FCollisionQueryParams Sight(SCENE_QUERY_STAT(HordeMelee), false, Target);
-					Sight.MobilityType = EQueryMobilityType::Static;
-					if (!Manager.GetWorld()->LineTraceTestByChannel(Chest, Target->GetActorLocation(), ECC_Visibility, Sight))
+					const float* Last = LastStrike.Find(Target);
+					if (MeleeDamage > 0.f && Strikes[GoalIndex].AttackerID == 0 &&
+						(!Last || Now - *Last >= HordeZombie::PlayerHitInterval))
 					{
-						Strikes.AddUnique(GoalIndex);
+						const FVector Chest = Feet + FVector(0., 0., 90.);
+						FCollisionQueryParams Sight(SCENE_QUERY_STAT(HordeMelee), false, Target);
+						Sight.MobilityType = EQueryMobilityType::Static;
+						if (!Manager.GetWorld()->LineTraceTestByChannel(Chest, Target->GetActorLocation(), ECC_Visibility, Sight))
+						{
+							Strikes[GoalIndex] = {ID, Chest};
+						}
 					}
 				}
 				State.ActionState = !bClose ? EHordeAIActionState::Chase :
@@ -349,11 +359,13 @@ void FHordeZombieSimulation::Step(FMassEntityManager& Entities, AMassReplication
 	});
 
 	// GAS callbacks and structural changes are kept outside the chunk traversal.
-	for (const int32 Goal : Strikes)
+	for (int32 Goal = 0; Goal < Strikes.Num(); ++Goal)
 	{
-		if (APawn* Pawn = Players[Goal].Get())
+		const FStrike& Strike = Strikes[Goal];
+		APawn* Pawn = Players[Goal].Get();
+		if (Strike.AttackerID != 0 && Pawn && Manager.ApplyZombieMeleeDamage(*Pawn, Strike.AttackerID, Strike.Origin, MeleeDamage))
 		{
-			Strike(*Pawn, Manager, Now);
+			LastStrike.Add(Players[Goal], Now);
 		}
 	}
 	if (!Expired.IsEmpty())
@@ -363,36 +375,9 @@ void FHordeZombieSimulation::Step(FMassEntityManager& Entities, AMassReplication
 		{
 			Removed.Add(Members.FindAndRemoveChecked(ID));
 			Manager.UnregisterServerEntity(ID);
+			UE_LOG(LogHordeAI, Verbose, TEXT("[Zombie] Removed corpse NetID=%d"), ID);
 		}
 		Entities.BatchDestroyEntities(Removed);
-	}
-}
-
-void FHordeZombieSimulation::Strike(APawn& Pawn, AMassReplicationManager& Manager, float Now)
-{
-	const float Damage = HordeZombie::StrikeDamage.GetValueOnGameThread();
-	const float* Last = LastStrike.Find(&Pawn);
-	if (Damage <= 0.f || (Last && Now - *Last < 0.85f))
-	{
-		return;
-	}
-	UAbilitySystemComponent* ASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(&Pawn);
-	if (!ASC)
-	{
-		return;
-	}
-	const TSubclassOf<UGameplayEffect> Effect = ULyraAssetManager::GetSubclass(ULyraGameData::Get().DamageGameplayEffect_SetByCaller);
-	if (Effect)
-	{
-		FGameplayEffectContextHandle Context = ASC->MakeEffectContext();
-		Context.AddInstigator(&Manager, &Manager);
-		FGameplayEffectSpecHandle Spec = ASC->MakeOutgoingSpec(Effect, 1.f, Context);
-		if (Spec.IsValid())
-		{
-			Spec.Data->SetSetByCallerMagnitude(LyraGameplayTags::SetByCaller_Damage, Damage);
-			LastStrike.Add(&Pawn, Now);
-			ASC->ApplyGameplayEffectSpecToSelf(*Spec.Data.Get());
-		}
 	}
 }
 

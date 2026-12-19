@@ -57,13 +57,19 @@ UHordeZombieVisuals::UHordeZombieVisuals()
 	Attack = AttackAsset.Object;
 }
 
-void UHordeZombieVisuals::ShowZombie(int32 NetID, const FVector& Feet, float Yaw, EHordeAIActionState State, float DistanceSquared)
+void UHordeZombieVisuals::ShowZombie(int32 NetID, const FVector& Feet, float Yaw, EHordeAIActionState State,
+	float HealthRatio, float DistanceSquared)
 {
 	FVisual& Visual = Visuals.FindOrAdd(NetID);
 	if (State == EHordeAIActionState::Dead && Visual.State != State)
 	{
 		Visual.DeathStart = GetWorld()->GetTimeSeconds();
 	}
+	else if (HealthRatio < Visual.HealthRatio && Visual.MeshIndex != INDEX_NONE)
+	{
+		Visual.HitStart = GetWorld()->GetTimeSeconds();
+	}
+	Visual.HealthRatio = HealthRatio;
 	Visual.NetID = NetID;
 	Visual.Feet = Feet;
 	Visual.Yaw = Yaw;
@@ -313,6 +319,13 @@ void UHordeZombieVisuals::UpdateMesh(FVisual& Visual, double Now)
 		const double Alpha = FMath::SmoothStep(0.0, 0.45, Now - Visual.DeathStart);
 		Rotation *= FQuat(FVector::ForwardVector, UE_DOUBLE_HALF_PI * Alpha);
 		Location.Z += 16.0 * Alpha;
+	}
+	else if (Now - Visual.HitStart < 0.22)
+	{
+		// Recoil only this follower, keeping the shared pose and the foot pivot intact.
+		const double Age = Now - Visual.HitStart;
+		const double Recoil = FMath::SmoothStep(0.0, 0.04, Age) * (1.0 - FMath::SmoothStep(0.04, 0.22, Age));
+		Rotation *= FQuat(FVector::ForwardVector, FMath::DegreesToRadians(5.0) * Recoil);
 	}
 	Mesh->SetWorldLocationAndRotation(Location, Rotation, false, nullptr, ETeleportType::TeleportPhysics);
 	Mesh->SetCastShadow(Visual.DistanceSquared < FMath::Square(900.0f));

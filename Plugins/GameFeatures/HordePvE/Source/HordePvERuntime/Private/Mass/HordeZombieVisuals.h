@@ -21,7 +21,7 @@ class UHordeZombieVisuals : public UActorComponent
 public:
 	UHordeZombieVisuals();
 
-	void ShowZombie(int32 NetID, const FVector& Feet, float Yaw, EHordeAIActionState State, float DistanceSquared);
+	void ShowZombie(int32 NetID, const FVector& Feet, float Yaw, EHordeAIActionState State, float HealthRatio, float DistanceSquared);
 	void HideZombie(int32 NetID);
 	/** Call once after submitting all interpolated transforms, including when the list becomes empty. */
 	void FinishFrame();
@@ -34,6 +34,8 @@ private:
 	{
 		FVector Feet = FVector::ZeroVector;
 		double DeathStart = 0.0;
+		double HitStart = -1.0;
+		float HealthRatio = 1.f;
 		float Yaw = 0.0f;
 		float DistanceSquared = 0.0f;
 		float Priority = 0.0f;

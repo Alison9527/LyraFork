@@ -3,8 +3,11 @@
 #include "Mass/MassReplicationManager.h"
 
 #include "AbilitySystemGlobals.h"
+#include "AbilitySystem/Attributes/LyraCombatSet.h"
 #include "AbilitySystem/Attributes/LyraHealthSet.h"
 #include "AbilitySystem/LyraAbilitySystemComponent.h"
+#include "AI/HordeAILog.h"
+#include "Character/LyraHealthComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/Engine.h"
 #include "Engine/World.h"
@@ -14,11 +17,13 @@
 #include "GameplayEffect.h"
 #include "HAL/IConsoleManager.h"
 #include "Kismet/GameplayStatics.h"
+#include "LyraGameplayTags.h"
 #include "Mass/HordeDamageProxyActor.h"
 #include "Mass/HordeProxyActor.h"
 #include "Mass/HordeZombieVisuals.h"
 #include "Net/UnrealNetwork.h"
 #include "Physics/LyraCollisionChannels.h"
+#include "UObject/ConstructorHelpers.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(MassReplicationManager)
 
@@ -121,10 +126,17 @@ namespace
 			PC->GetPlayerViewPoint(ViewLoc, ViewRot);
 
 			const FVector Dir = ViewRot.Vector();
-			const FVector Start = ViewLoc;
+			const APawn* Pawn = PC->GetPawn();
+			const FVector Start = Pawn ? ViewLoc + Dir * FVector::DotProduct(Pawn->GetActorLocation() - ViewLoc, Dir) : ViewLoc;
 			const FVector End = Start + Dir * 10000.0;
 
-			FCollisionQueryParams Params(SCENE_QUERY_STAT(HordeDamageProbe), /*bTraceComplex=*/true, PC->GetPawn());
+			FCollisionQueryParams Params(SCENE_QUERY_STAT(HordeDamageProbe), /*bTraceComplex=*/true, Pawn);
+			if (Pawn)
+			{
+				TArray<AActor*> Attached;
+				Pawn->GetAttachedActors(Attached);
+				Params.AddIgnoredActors(Attached);
+			}
 			TArray<FHitResult> Hits;
 			World->LineTraceMultiByChannel(Hits, Start, End, Lyra_TraceChannel_Weapon, Params);
 
@@ -146,7 +158,7 @@ namespace
 					i, Hit.bBlockingHit ? 1 : 0, Hit.Distance,
 					*GetNameSafe(HitActor),
 					HitActor ? *HitActor->GetClass()->GetName() : TEXT("None"),
-					HitActor ? *HitActor->GetActorLocation().ToString() : TEXT("None"),
+					*Hit.ImpactPoint.ToString(),
 					DamageProxy ? DamageProxy->GetHordeNetID() : (Cast<AMassReplicationManager>(HitActor) ? Hit.Item : INDEX_NONE),
 					*GetNameSafe(HitASC),
 					HitComp ? static_cast<int32>(HitComp->GetCollisionResponseToChannel(Lyra_TraceChannel_Weapon)) : -1);
@@ -155,7 +167,7 @@ namespace
 			if (Hits.Num() == 0)
 			{
 				UE_LOG(LogHordeReplication, Warning,
-					TEXT("[Probe]   no hits on Lyra_TraceChannel_Weapon; check that damage proxies exist on this client and are at the monster's location"));
+					TEXT("[Probe]   no hit along the center of the local view"));
 			}
 		}));
 }
@@ -171,6 +183,11 @@ AMassReplicationManager::AMassReplicationManager()
 	ZombieVisuals = CreateDefaultSubobject<UHordeZombieVisuals>(TEXT("ZombieVisuals"));
 	ZombieASC = CreateDefaultSubobject<ULyraAbilitySystemComponent>(TEXT("ZombieASC"));
 	ZombieHealthSet = CreateDefaultSubobject<ULyraHealthSet>(TEXT("ZombieHealthSet"));
+	// GE_Damage_Basic_SetByCaller modifies a captured source BaseDamage.
+	ZombieCombatSet = CreateDefaultSubobject<ULyraCombatSet>(TEXT("ZombieCombatSet"));
+	static ConstructorHelpers::FClassFinder<UGameplayEffect> MeleeGE(
+		TEXT("/Game/GameplayEffects/Damage/GE_Damage_Basic_SetByCaller"));
+	ZombieMeleeEffect = MeleeGE.Class;
 
 	SwarmerISM = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("SwarmerISM"));
 	SpitterISM = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("SpitterISM"));
@@ -191,6 +208,10 @@ void AMassReplicationManager::BeginPlay()
 	if (HasAuthority())
 	{
 		ZombieHealthSet->OnHealthChanged.AddUObject(this, &ThisClass::OnZombieHealthChanged);
+		if (!ZombieMeleeEffect)
+		{
+			UE_LOG(LogHordeAI, Error, TEXT("[Zombie] Missing ZombieMeleeEffect on %s. Melee damage is disabled."), *GetName());
+		}
 	}
 
 	// ISM 组件在构造函数中创建，网格可在蓝图里指定
@@ -320,6 +341,39 @@ void AMassReplicationManager::UnregisterServerEntity(int32 NetID)
 UAbilitySystemComponent* AMassReplicationManager::GetAbilitySystemComponent() const
 {
 	return ZombieASC;
+}
+
+bool AMassReplicationManager::ApplyZombieMeleeDamage(APawn& Target, int32 AttackerID, const FVector& Origin, float Damage)
+{
+	if (!HasAuthority() || !ZombieMeleeEffect || !FMath::IsFinite(Damage) || Damage <= 0.f)
+	{
+		return false;
+	}
+	UAbilitySystemComponent* PlayerASC = UAbilitySystemGlobals::GetAbilitySystemComponentFromActor(&Target);
+	const ULyraHealthComponent* Health = ULyraHealthComponent::FindHealthComponent(&Target);
+	if (!PlayerASC || PlayerASC->GetAvatarActor() != &Target || !Health || Health->IsDeadOrDying() || Health->GetHealth() <= 0.f)
+	{
+		return false;
+	}
+
+	// Make the horde the instigator. The actor is stationary, so supply the
+	// actual attacking entity's location for directional feedback and falloff.
+	FGameplayEffectContextHandle Context = ZombieASC->MakeEffectContext();
+	Context.AddOrigin(Origin);
+	const FGameplayEffectSpecHandle Spec = ZombieASC->MakeOutgoingSpec(ZombieMeleeEffect, 1.f, Context);
+	if (!Spec.IsValid())
+	{
+		UE_LOG(LogHordeAI, Warning, TEXT("[Zombie] Could not create melee spec for %s"), *GetNameSafe(ZombieMeleeEffect.Get()));
+		return false;
+	}
+	Spec.Data->SetSetByCallerMagnitude(LyraGameplayTags::SetByCaller_Damage, Damage);
+	const float PreviousHealth = Health->GetHealth();
+	const FActiveGameplayEffectHandle Result = ZombieASC->ApplyGameplayEffectSpecToTarget(*Spec.Data, PlayerASC);
+	UE_LOG(LogHordeAI, Log, TEXT("[Zombie] Melee NetID=%d Target=%s GE=%s HP=%.1f -> %.1f"),
+		AttackerID, *GetNameSafe(&Target), *GetNameSafe(ZombieMeleeEffect.Get()), PreviousHealth,
+		PlayerASC->GetNumericAttribute(ULyraHealthSet::GetHealthAttribute()));
+	// Instant effects execute successfully without leaving an active handle.
+	return Result.WasSuccessfullyApplied();
 }
 
 void AMassReplicationManager::OnZombieHealthChanged(AActor* InstigatorActor, AActor* Causer,
@@ -663,7 +717,7 @@ void AMassReplicationManager::TickClientVisualInterpolation(float DeltaTime)
 
 		if (State.bZombie)
 		{
-			ZombieVisuals->ShowZombie(Pair.Key, State.CurrentLocation, State.CurrentYaw, State.ActionState,
+			ZombieVisuals->ShowZombie(Pair.Key, State.CurrentLocation, State.CurrentYaw, State.ActionState, State.HealthRatio,
 				FVector::DistSquared(State.CurrentLocation, LocalPlayerLocation));
 			continue;
 		}

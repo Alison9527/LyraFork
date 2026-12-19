@@ -14,6 +14,7 @@ class APlayerController;
 class APawn;
 class UAbilitySystemComponent;
 class UGameplayEffect;
+class UUserWidget;
 
 UENUM(BlueprintType)
 enum class EHordeGamePhase : uint8
@@ -45,6 +46,7 @@ public:
 
 	//~UActorComponent interface
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 	//~End of UActorComponent interface
@@ -74,6 +76,14 @@ public:
 	FOnHordePhaseChanged OnPhaseChanged;
 
 protected:
+	void UpdatePlayerHealthBars();
+
+	UPROPERTY()
+	TSubclassOf<UUserWidget> HealthBarClass;
+
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UUserWidget>> HealthBars;
+
 	/** 仅服务端执行 */
 	void TransitionToPhase(EHordeGamePhase NewPhase);
 	void HandleIntermissionStart();

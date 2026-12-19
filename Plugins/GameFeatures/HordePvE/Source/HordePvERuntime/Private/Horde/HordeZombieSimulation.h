@@ -44,7 +44,6 @@ private:
 	void Step(FMassEntityManager& Entities, AMassReplicationManager& Manager, float DeltaSeconds, float Now);
 	void AddNeighbor(const FVector& Position, int32 ID);
 	FVector Separation(const FVector& Position, int32 ID) const;
-	void Strike(APawn& Pawn, AMassReplicationManager& Manager, float Now);
 
 	FHordeCrowdField Field;
 	TUniquePtr<FMassEntityQuery> Query;

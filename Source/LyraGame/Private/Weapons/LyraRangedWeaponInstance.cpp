@@ -5,6 +5,8 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "Camera/LyraCameraComponent.h"
+#include "Camera/LyraPlayerCameraManager.h"
+#include "GameFramework/PlayerController.h"
 #include "Physics/PhysicalMaterialWithTags.h"
 #include "Weapons/LyraWeaponInstance.h"
 
@@ -122,6 +124,31 @@ void ULyraRangedWeaponInstance::AddSpread()
 #endif
 }
 
+float ULyraRangedWeaponInstance::GetAimingAlpha() const
+{
+	if (const ULyraCameraComponent* Camera = ULyraCameraComponent::FindCameraComponent(GetPawn()))
+	{
+		float Weight = 0.f;
+		FGameplayTag Tag;
+		Camera->GetBlendInfo(Weight, Tag);
+		return Tag == TAG_Lyra_Weapon_SteadyAimingCamera ? FMath::Clamp(Weight, 0.f, 1.f) : 0.f;
+	}
+	return 0.f;
+}
+
+void ULyraRangedWeaponInstance::AddViewRecoil()
+{
+	APawn* Pawn = GetPawn();
+	APlayerController* PC = Pawn ? Pawn->GetController<APlayerController>() : nullptr;
+	if (PC && PC->IsLocalPlayerController() && !PC->IsLookInputIgnored())
+	{
+		if (ALyraPlayerCameraManager* Camera = Cast<ALyraPlayerCameraManager>(PC->PlayerCameraManager))
+		{
+			Camera->AddViewRecoil(ViewRecoil, GetAimingAlpha());
+		}
+	}
+}
+
 float ULyraRangedWeaponInstance::GetDistanceAttenuation(float Distance, const FGameplayTagContainer* SourceTags, const FGameplayTagContainer* TargetTags) const
 {
 	const FRichCurve* Curve = DistanceDamageFalloff.GetRichCurveConst();
@@ -193,15 +220,7 @@ bool ULyraRangedWeaponInstance::UpdateMultipliers(float DeltaSeconds)
 	const bool bJumpFallMultiplerIs1 = FMath::IsNearlyEqual(JumpFallMultiplier, 1.0f, MultiplierNearlyEqualThreshold);
 
 	// Determine if we are aiming down sights, and apply the bonus based on how far into the camera transition we are
-	float AimingAlpha = 0.0f;
-	if (const ULyraCameraComponent* CameraComponent = ULyraCameraComponent::FindCameraComponent(Pawn))
-	{
-		float TopCameraWeight;
-		FGameplayTag TopCameraTag;
-		CameraComponent->GetBlendInfo(/*out*/ TopCameraWeight, /*out*/ TopCameraTag);
-
-		AimingAlpha = (TopCameraTag == TAG_Lyra_Weapon_SteadyAimingCamera) ? TopCameraWeight : 0.0f;
-	}
+	const float AimingAlpha = GetAimingAlpha();
 	const float AimingMultiplier = FMath::GetMappedRangeValueClamped(
 		/*InputRange=*/ FVector2D(0.0f, 1.0f),
 		/*OutputRange=*/ FVector2D(1.0f, SpreadAngleMultiplier_Aiming),

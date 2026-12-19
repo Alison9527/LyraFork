@@ -32,6 +32,7 @@ public class HordePvERuntime : ModuleRules
 				"InputCore",
 				"NetCore",
 				"PhysicsCore",
+				"AIModule",
 
 				// Lyra 主干与模块化插件架构
 				"LyraGame",
@@ -70,7 +71,6 @@ public class HordePvERuntime : ModuleRules
 			new string[]
 			{
 				"EnhancedInput",
-				"AIModule",
 				"NavigationSystem",
 				"AnimGraphRuntime",
 				"CommonUI",

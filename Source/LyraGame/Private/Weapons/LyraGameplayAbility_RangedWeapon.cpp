@@ -616,6 +616,7 @@ void ULyraGameplayAbility_RangedWeapon::OnTargetDataReadyCallback(const FGamepla
           ULyraRangedWeaponInstance* WeaponData = GetWeaponInstance();
           check(WeaponData);
           WeaponData->AddSpread();
+          WeaponData->AddViewRecoil();
 
           // 12. 【核心伤害触发】调用蓝图可实现事件
           // 这是 C++ 交接给策划蓝图的终点。蓝图会在这里接收 TargetData，并向目标应用 GameplayEffect（如扣血 25 点）。
